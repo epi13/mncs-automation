@@ -31,7 +31,8 @@ mncs 0.17;
 //
 // Fact codes (host-observed, documented in docs/MODEL.md):
 //   repo: 0 clean, 1 dirty-generated-only, 2 dirty-other, 3 unknown.
-//   branch: 0 mainline, 1 foreign, 2 unknown.
+//   branch: 0 mainline, 1 foreign, 2 unknown, 3 not-applicable
+//           (for registered local projects without Git).
 //   claim: 0 none, 1 self, 2 foreign, 3 adopted.
 //   target: 0 whole-file, 1 region-in-file, 2 human-only, 3 unknown.
 //   region: 0 missing, 1 invalid, 2 valid, 3 not-applicable.
@@ -162,7 +163,10 @@ fn gate_fn(
     if region == 1 {
         return GateVerdict { gate: gate_code(Gate.Escalate), reason: gate_reason_code(GateReason.EscalateAmbiguousMarkers) };
     }
-    if branch == 2 || output == 4 {
+    // Unknown and out-of-range branch facts remain fail-closed. A
+    // registered non-Git project reports not-applicable (3), which has
+    // no Git branch restriction to enforce.
+    if branch == 2 || branch > 3 || output == 4 {
         return GateVerdict { gate: gate_code(Gate.Defer), reason: gate_reason_code(GateReason.DeferredAmbiguous) };
     }
     if defer_bound > 0 && defer_count > defer_bound {

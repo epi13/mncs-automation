@@ -26,6 +26,9 @@ def cache_dir(explicit: str | None = None) -> str:
     env = os.environ.get("MNCS_CACHE_DIR")
     if env:
         return env
+    provider_cache = os.environ.get("MNCS_PROVIDER_CACHE")
+    if provider_cache:
+        return provider_cache
     base = os.environ.get("XDG_CACHE_HOME") or os.path.join(
         os.path.expanduser("~"), ".cache")
     return os.path.join(base, "mncs-automation")

@@ -22,6 +22,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[1]
 import sys
@@ -83,6 +84,26 @@ def adopt(observed: int, regenerated: int, canonical: int) -> dict[str, Any]:
     return native.adopt_observed(
         mncs=MNCS, libraries=LIBRARIES, observed_gen=observed,
         regenerated_gen=regenerated, canonical_gen=canonical)
+
+
+class NativeCacheDirectoryTests(unittest.TestCase):
+    def test_provider_cache_is_used_when_explicit_environment_is_unset(self) -> None:
+        with mock.patch.dict(os.environ, {
+                "MNCS_PROVIDER_CACHE": "/provider/cache"}, clear=True):
+            self.assertEqual(native.cache_dir(), "/provider/cache")
+
+    def test_mncs_cache_dir_precedes_provider_cache(self) -> None:
+        with mock.patch.dict(os.environ, {
+                "MNCS_CACHE_DIR": "/explicit/cache",
+                "MNCS_PROVIDER_CACHE": "/provider/cache"}, clear=True):
+            self.assertEqual(native.cache_dir(), "/explicit/cache")
+
+    def test_explicit_argument_precedes_environment(self) -> None:
+        with mock.patch.dict(os.environ, {
+                "MNCS_CACHE_DIR": "/explicit/cache",
+                "MNCS_PROVIDER_CACHE": "/provider/cache"}, clear=True):
+            self.assertEqual(native.cache_dir("/argument/cache"),
+                             "/argument/cache")
 
 
 class ReconcileCase(unittest.TestCase):
@@ -246,6 +267,39 @@ class NativeProjectionPlanTests(unittest.TestCase):
         self.assertEqual(plan["gate_reason"],
                          codes.GATE_REASON_FOREIGN_CLAIM)
         self.assertEqual(plan["action"], codes.RECON_REGENERATE)
+        self.assertFalse(plan["execute"])
+
+    @need_mncs
+    def test_plan_bridge_allows_not_applicable_branch(self) -> None:
+        assert MNCS is not None
+        plan = native.plan_tick(
+            mncs=MNCS, libraries=LIBRARIES, canonical_gen=5,
+            observed_gen=4, inputs_changed=0, verdict=codes.VERDICT_PASS,
+            require_verified=1, repo=codes.REPO_CLEAN,
+            branch=codes.BRANCH_NOT_APPLICABLE, claim=codes.CLAIM_NONE,
+            target=codes.TARGET_WHOLE_FILE,
+            region=codes.REGION_NOT_APPLICABLE,
+            output=codes.OUTPUT_MISSING, splice_ok=0, defer_count=0,
+            defer_bound=0, unpublished=0, threshold=0,
+            oldest_unpublished_ms=0, now_ms=9_000, max_latency_ms=0)
+        self.assertEqual(plan["gate"], codes.GATE_PROCEED)
+        self.assertTrue(plan["execute"])
+
+    @need_mncs
+    def test_plan_bridge_defers_unknown_branch(self) -> None:
+        assert MNCS is not None
+        plan = native.plan_tick(
+            mncs=MNCS, libraries=LIBRARIES, canonical_gen=5,
+            observed_gen=4, inputs_changed=0, verdict=codes.VERDICT_PASS,
+            require_verified=1, repo=codes.REPO_CLEAN,
+            branch=codes.BRANCH_UNKNOWN, claim=codes.CLAIM_NONE,
+            target=codes.TARGET_WHOLE_FILE,
+            region=codes.REGION_NOT_APPLICABLE,
+            output=codes.OUTPUT_MISSING, splice_ok=0, defer_count=0,
+            defer_bound=0, unpublished=0, threshold=0,
+            oldest_unpublished_ms=0, now_ms=9_000, max_latency_ms=0)
+        self.assertEqual(plan["gate"], codes.GATE_DEFER)
+        self.assertEqual(plan["gate_reason"], codes.GATE_REASON_AMBIGUOUS)
         self.assertFalse(plan["execute"])
 
     @need_mncs

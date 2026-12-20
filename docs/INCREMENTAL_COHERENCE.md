@@ -22,5 +22,7 @@ impact; Language Service remains that authority.
 Native regression cases live in `tests/test_coherence.py`. For an isolated
 worktree, existing integration tests accept `MNCS_WORKSPACE_ROOT`; the native
 transport's existing `MNCS_TEST_NATIVE` supplies Test-owned assertion libraries.
-Use a writable `MNCS_CACHE_DIR` when the default user cache is read-only. These
-are fixture/provider addresses, not equivalence identities.
+Use `MNCS_CACHE_DIR` to override the cache location. When it is unset, the
+bridge uses `MNCS_PROVIDER_CACHE` if Environment supplied one before falling
+back to the user cache. These are fixture/provider addresses, not equivalence
+identities.

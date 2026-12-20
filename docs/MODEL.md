@@ -189,7 +189,8 @@ Gates 0 proceed · 1 defer · 2 escalate. Gate reasons 0 ok ·
 
 Fact codes (host-observed, native-interpreted): repo 0 clean ·
 1 dirty-generated-only · 2 dirty-other · 3 unknown; branch
-0 mainline · 1 foreign · 2 unknown; claim 0 none · 1 self ·
+0 mainline · 1 foreign · 2 unknown · 3 not-applicable (registered
+non-Git project); claim 0 none · 1 self ·
 2 foreign · 3 adopted; target 0 whole-file · 1 region-in-file ·
 2 human-only · 3 unknown; region 0 missing · 1 invalid · 2 valid ·
 3 not-applicable (shared with `mncs.doc.region`); output 0 missing ·
