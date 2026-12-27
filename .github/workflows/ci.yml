@@ -1,0 +1,156 @@
+name: Gen-10 Native CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  native-gen10:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout mncs-automation
+        uses: actions/checkout@v4
+        with:
+          path: mncs-automation
+
+      - name: Checkout mncs-language (pinned Rust CLI revision)
+        uses: actions/checkout@v4
+        with:
+          repository: epi13/mncs-language
+          ref: f06513c35583ab74258b360ca4a903d9b487f14f
+          path: mncs-language
+
+      - name: Checkout mncs-stdlib
+        uses: actions/checkout@v4
+        with:
+          repository: epi13/mncs-stdlib
+          ref: 90eaa0c5a94355ab7f3ecaf46c0f93c79d62e4b0
+          path: mncs-stdlib
+
+      - name: Checkout mncs-platform
+        uses: actions/checkout@v4
+        with:
+          repository: epi13/mncs-platform
+          ref: 88eb5e0a4eff993bc3155d1f0c5c8b3521c85a91
+          path: mncs-platform
+
+      - name: Checkout mncs-test
+        uses: actions/checkout@v4
+        with:
+          repository: epi13/mncs-test
+          ref: 312bb983067d60b160424fe5397e9a53b917dad5
+          path: mncs-test
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            mncs-language/target
+          key: ${{ runner.os }}-mncs-cli-f06513c35583
+
+      - name: Build mncs CLI
+        working-directory: mncs-language
+        run: cargo build --release -p mncs-cli
+
+      - name: Run all 7 native MNCS test suites (83 tests)
+        run: |
+          set -euo pipefail
+          MNCS="$PWD/mncs-language/target/release/mncs"
+          AUTO="$PWD/mncs-automation"
+          STDLIB="$PWD/mncs-stdlib/library"
+          TEST_NATIVE="$PWD/mncs-test/native"
+          for suite in \
+            "$AUTO/native/mncs/automation/time.mncs" \
+            "$AUTO/native/mncs/automation/schedule.mncs" \
+            "$AUTO/native/mncs/automation/trigger.mncs" \
+            "$AUTO/native/mncs/automation/evaluation.mncs" \
+            "$AUTO/native/mncs/automation/reconcile.mncs" \
+            "$AUTO/native/mncs/automation/projection.mncs" \
+            "$AUTO/tests/native/automation_convergence_tests.mncs"
+          do
+            echo "=== Running $(basename "$suite") ==="
+            "$MNCS" test "$suite" \
+              --library "$AUTO/native" \
+              --library "$STDLIB" \
+              --library "$TEST_NATIVE" \
+              --step-budget 16000000 \
+              --format json | python3 -c "import sys,json; d=json.load(sys.stdin); print(d['verdict'], d['summary']); assert d['verdict']=='PASS' and d['summary']['failed']==0 and d['summary']['passed']>0"
+          done
+
+      - name: Verify empty selection fails closed
+        run: |
+          MNCS="$PWD/mncs-language/target/release/mncs"
+          set +e
+          OUT=$("$MNCS" test "$PWD/mncs-automation/native/mncs/automation/coherence.mncs" \
+            --library "$PWD/mncs-automation/native" \
+            --library "$PWD/mncs-stdlib/library" \
+            --library "$PWD/mncs-test/native" \
+            --format json)
+          RC=$?
+          set -e
+          test "$RC" -eq 2
+          echo "$OUT" | python3 -c "import sys,json; d=json.load(sys.stdin); assert d['classification']=='invalid_invocation'"
+
+      - name: Verify all 4 Gen-10 native applications end-to-end
+        run: |
+          set -euo pipefail
+          MNCS="$PWD/mncs-language/target/release/mncs"
+          AUTO="$PWD/mncs-automation"
+          STDLIB="$PWD/mncs-stdlib/library"
+          TEST_NATIVE="$PWD/mncs-test/native"
+          PLAT="$PWD/mncs-platform/src"
+
+          # 1. Reconcile app (plan + adopt + revisit)
+          PLAN_REQ='{"projection":"mncs-doc:rfc-index","canonical_gen":5,"observed_gen":4,"inputs_changed":0,"verdict":1,"require_verified":1,"repo":0,"branch":3,"claim":0,"target":0,"region":3,"output":0,"splice_ok":0,"defer_count":0,"defer_bound":0,"unpublished":0,"threshold":0,"oldest_unpublished_ms":0,"now_ms":9000,"max_latency_ms":0}'
+          echo "$PLAN_REQ" | "$MNCS" run-app "$AUTO/apps/mncs-automation-reconcile.json" \
+            --library "$AUTO/native" --library "$STDLIB" --library "$TEST_NATIVE" \
+            --step-budget 4000000 -- plan | python3 -c "import sys,json; d=json.load(sys.stdin); assert d['execute'] is True and d['gate_name']=='proceed'"
+
+          # 2. Coherence app
+          echo '{"current":1,"chain_known":1,"interests":4,"changes":4,"scope_matches":1,"wait":0,"event":0,"due":0}' | \
+            "$MNCS" run-app "$AUTO/apps/mncs-automation-coherence.json" \
+            --library "$AUTO/native" --library "$STDLIB" --library "$TEST_NATIVE" \
+            --step-budget 4000000 -- pass-tick | python3 -c "import sys,json; d=json.load(sys.stdin); assert d['disposition']==1"
+
+          # 3. Resource-headroom app
+          SUBJ="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          SAMPLE="{\"schema\":\"mncs.system-monitor.snapshot.v1\",\"observed_at\":10000,\"host\":{\"memory_available_bytes\":8192},\"execution_records\":{\"schema\":\"mncs.system-monitor.execution-records.v1\",\"records\":[{\"execution\":\"forge-1\",\"source\":\"forge_receipt\",\"subject_identity\":\"$SUBJ\",\"resource_envelope\":{\"declared\":true,\"memory_max_bytes\":4096},\"resource_observations\":{\"cgroup_memory_peak_bytes\":3000}}]}}"
+          echo "$SAMPLE" | "$MNCS" run-app "$AUTO/apps/mncs-automation-resource.json" \
+            --library "$AUTO/native" --library "$STDLIB" --library "$TEST_NATIVE" \
+            --grant-time clock_cap --step-budget 4000000 -- forge-1 "$SUBJ" 3500 125 256 60000 15000 | \
+            python3 -c "import sys,json; d=json.load(sys.stdin); assert d['condition']=='true' and d['evidence']['remaining_after_reserve_bytes']==4186"
+
+          # 4. Persistent CLI app (define + dry-run + live tick + external ledger + replay dedup)
+          STATE_DIR=$(mktemp -d)
+          LEDGER=$(mktemp)
+          TARGET=$(mktemp)
+          printf '#!/bin/sh\necho "$1|$2|$3" >> "%s"\nexit 0\n' "$LEDGER" > "$TARGET"
+          chmod +x "$TARGET"
+          DEF='{"schema_version":"mncs.automation-definition/1","name":"ci-job","trigger_kind":"schedule","schedule_kind":"one-shot","at_ms":5000}'
+          echo "$DEF" | "$MNCS" run-app "$AUTO/apps/mncs-automation.json" \
+            --library "$AUTO/native" --library "$STDLIB" --library "$TEST_NATIVE" --library "$PLAT" \
+            --grant-fs "fs_root=$STATE_DIR" --grant-time clock_cap --grant-process "process_capability=$TARGET" \
+            --step-budget 16000000 -- define 1000
+          "$MNCS" run-app "$AUTO/apps/mncs-automation.json" \
+            --library "$AUTO/native" --library "$STDLIB" --library "$TEST_NATIVE" --library "$PLAT" \
+            --grant-fs "fs_root=$STATE_DIR" --grant-time clock_cap --grant-process "process_capability=$TARGET" \
+            --step-budget 16000000 -- tick 6000 dry 0 "$TARGET"
+          test "$(wc -l < "$LEDGER")" -eq 0
+          "$MNCS" run-app "$AUTO/apps/mncs-automation.json" \
+            --library "$AUTO/native" --library "$STDLIB" --library "$TEST_NATIVE" --library "$PLAT" \
+            --grant-fs "fs_root=$STATE_DIR" --grant-time clock_cap --grant-process "process_capability=$TARGET" \
+            --step-budget 16000000 -- tick 6000 live 0 "$TARGET"
+          test "$(wc -l < "$LEDGER")" -eq 1
+          "$MNCS" run-app "$AUTO/apps/mncs-automation.json" \
+            --library "$AUTO/native" --library "$STDLIB" --library "$TEST_NATIVE" --library "$PLAT" \
+            --grant-fs "fs_root=$STATE_DIR" --grant-time clock_cap --grant-process "process_capability=$TARGET" \
+            --step-budget 16000000 -- tick 9000 live 0 "$TARGET"
+          test "$(wc -l < "$LEDGER")" -eq 1
+          rm -rf "$STATE_DIR" "$LEDGER" "$TARGET"

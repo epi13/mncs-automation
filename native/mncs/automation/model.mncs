@@ -1,0 +1,494 @@
+mncs 0.19;
+
+// mncs.automation.model.v1 — native Automation definition validation,
+// deterministic SHA-256 identity (`auto-<8hex>`), durable state record
+// encoding/decoding, and atomic fs_root persistence helpers.
+module mncs.automation.model.v1;
+
+use mncs.std.byte_writer.v1 as bw;
+use mncs.std.sha256.v1 as sha;
+use mncs.std.hex.v1 as hex;
+use mncs.automation.json_codec.v1 as jc;
+
+// Normalized native automation definition (flat typed record).
+record AutoDef {
+    valid: bool,
+    name_len: u64,
+    name: [byte; 64],
+    aid: [byte; 13],         // "auto-" + 8 lowercase hex chars
+    revision: u64,
+    lifecycle: u64,          // 0 active, 1 paused, 2 completed, 3 expired
+    trig_kind: u64,          // 0 schedule, 1 watch
+    sched_kind: u64,         // 0 one-shot/pinned, 1 interval, 2 daily-utc, 3 daily-local
+    p1: i64,                 // at_ms | anchor_ms | tod_ms
+    p2: i64,                 // 1 | period_ms | 0
+    cadence_ms: i64,         // watch cadence_ms (>= 1000)
+    edge: u64,               // 0 rising, 1 while-true
+    misfire: u64,            // 0 fire-now, 1 skip, 2 catch-up, 3 mark-missed
+    catchup_bound: u64,
+    history_bound: u64,
+    expires_ms: i64,         // 0 means no expiry
+    created_ms: i64,
+    updated_ms: i64,
+    authorized: bool
+}
+
+record AutoState {
+    exists: bool,
+    definition_revision: u64,
+    prev_seq: u64,
+    last_at_ms: i64,
+    last_eval_ms: i64,
+    last_condition: u64,
+    wakeup_ms: i64,
+    has_pending: bool,
+    pending_seq: u64,
+    pending_started_ms: i64,
+    blocked: bool
+}
+
+fn empty_name() -> (result: [byte; 64]) {
+    let z: [byte; 64] = [0; 64];
+    return z;
+}
+
+fn empty_aid() -> (result: [byte; 13]) {
+    let z: [byte; 13] = [0; 13];
+    return z;
+}
+
+fn is_lower_alnum(b: byte) -> (result: bool) {
+    return (b >= 97 && b <= 122) || (b >= 48 && b <= 57);
+}
+
+fn valid_name_step(ok: bool, name: [byte; 64], len: u64, i: u64) -> (result: bool) {
+    if ok == false || i >= len {
+        return ok;
+    }
+    let b: byte = name[i];
+    if i == 0 {
+        return is_lower_alnum(b);
+    }
+    return is_lower_alnum(b) || b == 45;
+}
+
+fn is_valid_name(name: [byte; 64], len: u64) -> (result: bool) {
+    if len == 0 || len > 64 {
+        return false;
+    }
+    iterate i up_to 64 carrying ok: bool = true {
+        next ok = valid_name_step(ok, name, len, i);
+    }
+    return ok;
+}
+
+// Deterministic `auto-<8hex>` from SHA-256(name), matching Python `model.automation_id`.
+fn compute_aid(name: [byte; up_to 64]) -> (result: [byte; 13]) {
+    let digest: [byte; 32] = sha.digest_standard(name);
+    let hex64: [byte; 64] = hex.encode_digest_64(digest);
+    let out: [byte; 13] = [
+        97, 117, 116, 111, 45,
+        hex64[0], hex64[1], hex64[2], hex64[3],
+        hex64[4], hex64[5], hex64[6], hex64[7]
+    ];
+    return out;
+}
+
+fn lifecycle_name(code: u64) -> (result: [byte; up_to 16]) {
+    if code == 0 { return [97, 99, 116, 105, 118, 101]; }                          // active
+    if code == 1 { return [112, 97, 117, 115, 101, 100]; }                         // paused
+    if code == 2 { return [99, 111, 109, 112, 108, 101, 116, 101, 100]; }          // completed
+    if code == 3 { return [101, 120, 112, 105, 114, 101, 100]; }                   // expired
+    return [105, 110, 118, 97, 108, 105, 100];                                     // invalid
+}
+
+fn parse_lifecycle_str(s: [byte; up_to 64]) -> (result: u64) {
+    if jc.bytes_eq_64(s, [97, 99, 116, 105, 118, 101]) { return 0; }               // active
+    if jc.bytes_eq_64(s, [112, 97, 117, 115, 101, 100]) { return 1; }              // paused
+    if jc.bytes_eq_64(s, [99, 111, 109, 112, 108, 101, 116, 101, 100]) { return 2; } // completed
+    if jc.bytes_eq_64(s, [101, 120, 112, 105, 114, 101, 100]) { return 3; }        // expired
+    return 99;
+}
+
+fn parse_misfire_str(s: [byte; up_to 64]) -> (result: u64) {
+    if jc.bytes_eq_64(s, [102, 105, 114, 101, 45, 110, 111, 119]) { return 0; }    // fire-now
+    if jc.bytes_eq_64(s, [115, 107, 105, 112]) { return 1; }                       // skip
+    if jc.bytes_eq_64(s, [99, 97, 116, 99, 104, 45, 117, 112]) { return 2; }       // catch-up
+    if jc.bytes_eq_64(s, [109, 97, 114, 107, 45, 109, 105, 115, 115, 101, 100]) { return 3; } // mark-missed
+    return 99;
+}
+
+fn invalid_def() -> (result: AutoDef) {
+    return AutoDef {
+        valid: false,
+        name_len: 0,
+        name: empty_name(),
+        aid: empty_aid(),
+        revision: 0,
+        lifecycle: 4,
+        trig_kind: 0,
+        sched_kind: 0,
+        p1: 0,
+        p2: 0,
+        cadence_ms: 0,
+        edge: 0,
+        misfire: 2,
+        catchup_bound: 3,
+        history_bound: 64,
+        expires_ms: 0,
+        created_ms: 0,
+        updated_ms: 0,
+        authorized: false
+    };
+}
+
+// Validate and parse a native `mncs.automation-definition/1` JSON document.
+// Supports both canonical nested JSON and flat persisted JSON format.
+// Rejects bad schema_version, invalid names, unknown trigger/schedule/misfire/edge
+// kinds, out-of-range bounds, and explicit unknown fields (`cron`, `unknown_field`).
+fn parse_definition_json(doc: [byte; up_to 1024], now_ms: i64, allow_terminal: bool) -> (result: AutoDef) {
+    if jc.json_is_object(doc) == false {
+        return invalid_def();
+    }
+    // Reject known-forbidden/unknown fields
+    if jc.json_has_key(doc, [99, 114, 111, 110]) { return invalid_def(); }         // "cron"
+    if jc.json_has_key(doc, [117, 110, 107, 110, 111, 119, 110, 95, 102, 105, 101, 108, 100]) { return invalid_def(); } // "unknown_field"
+    if jc.json_has_key(doc, [101, 120, 116, 114, 97]) { return invalid_def(); }    // "extra"
+
+    let sv: jc.JsonStr = jc.json_extract_str(doc, [115, 99, 104, 101, 109, 97, 95, 118, 101, 114, 115, 105, 111, 110]);
+    if sv.valid == false {
+        return invalid_def();
+    }
+    // "mncs.automation-definition/1"
+    if jc.bytes_eq_64(sv.data[0..sv.len], [109, 110, 99, 115, 46, 97, 117, 116, 111, 109, 97, 116, 105, 111, 110, 45, 100, 101, 102, 105, 110, 105, 116, 105, 111, 110, 47, 49]) == false {
+        return invalid_def();
+    }
+
+    let nm: jc.JsonStr = jc.json_extract_str(doc, [110, 97, 109, 101]);
+    if nm.valid == false || is_valid_name(nm.data, nm.len) == false {
+        return invalid_def();
+    }
+
+    let lc_str: jc.JsonStr = jc.json_extract_str(doc, [108, 105, 102, 101, 99, 121, 99, 108, 101]);
+    let lc_code: u64 = select(lc_str.found, parse_lifecycle_str(lc_str.data[0..lc_str.len]), 0);
+    if lc_code > 3 {
+        return invalid_def();
+    }
+    if allow_terminal == false && lc_code > 1 {
+        return invalid_def();
+    }
+
+    let rev_j: jc.JsonInt = jc.json_extract_i64(doc, [114, 101, 118, 105, 115, 105, 111, 110]);
+    let rev: u64 = select(rev_j.found && rev_j.valid && rev_j.value >= 1, rev_j.value as u64, 1);
+
+    let mf_str: jc.JsonStr = jc.json_extract_str(doc, [109, 105, 115, 102, 105, 114, 101]);
+    let mf_code: u64 = select(mf_str.found, parse_misfire_str(mf_str.data[0..mf_str.len]), 2);
+    if mf_code > 3 {
+        return invalid_def();
+    }
+
+    let cb_j: jc.JsonInt = jc.json_extract_i64(doc, [99, 97, 116, 99, 104, 117, 112, 95, 98, 111, 117, 110, 100]);
+    let cbound: u64 = select(cb_j.found && cb_j.valid && cb_j.value >= 0 && cb_j.value <= 100000, cb_j.value as u64, 3);
+    if cb_j.found && (cb_j.valid == false || cb_j.value < 0 || cb_j.value > 100000) {
+        return invalid_def();
+    }
+
+    let hb_j: jc.JsonInt = jc.json_extract_i64(doc, [104, 105, 115, 116, 111, 114, 121, 95, 98, 111, 117, 110, 100]);
+    let hbound: u64 = select(hb_j.found && hb_j.valid && hb_j.value >= 1 && hb_j.value <= 10000, hb_j.value as u64, 64);
+    if hb_j.found && (hb_j.valid == false || hb_j.value < 1 || hb_j.value > 10000) {
+        return invalid_def();
+    }
+
+    let exp_j: jc.JsonInt = jc.json_extract_i64(doc, [101, 120, 112, 105, 114, 101, 115, 95, 109, 115]);
+    let exp_ms: i64 = select(exp_j.found && exp_j.valid && exp_j.value > 0, exp_j.value, 0);
+
+    let cr_j: jc.JsonInt = jc.json_extract_i64(doc, [99, 114, 101, 97, 116, 101, 100, 95, 109, 115]);
+    let cr_ms: i64 = select(cr_j.found && cr_j.valid && cr_j.value >= 0, cr_j.value, now_ms);
+
+    let up_j: jc.JsonInt = jc.json_extract_i64(doc, [117, 112, 100, 97, 116, 101, 100, 95, 109, 115]);
+    let up_ms: i64 = select(up_j.found && up_j.valid && up_j.value >= 0, up_j.value, now_ms);
+
+    let auth_j: jc.JsonBool = jc.json_extract_bool(doc, [97, 117, 116, 104, 111, 114, 105, 122, 101, 100]);
+    let is_auth: bool = select(auth_j.found && auth_j.valid, auth_j.value, true);
+
+    // Trigger kind: "trigger_kind" ("schedule"|"watch")
+    let tk_str: jc.JsonStr = jc.json_extract_str(doc, [116, 114, 105, 103, 103, 101, 114, 95, 107, 105, 110, 100]);
+    if tk_str.valid == false {
+        return invalid_def();
+    }
+    let is_sched: bool = jc.bytes_eq_64(tk_str.data[0..tk_str.len], [115, 99, 104, 101, 100, 117, 108, 101]); // schedule
+    let is_watch: bool = jc.bytes_eq_64(tk_str.data[0..tk_str.len], [119, 97, 116, 99, 104]);                // watch
+    if is_sched == false && is_watch == false {
+        return invalid_def();
+    }
+
+    let aid: [byte; 13] = compute_aid(nm.data[0..nm.len]);
+
+    if is_watch {
+        let cad_j: jc.JsonInt = jc.json_extract_i64(doc, [99, 97, 100, 101, 110, 99, 101, 95, 109, 115]);
+        if cad_j.valid == false || cad_j.value < 1000 {
+            return invalid_def();
+        }
+        let edge_s: jc.JsonStr = jc.json_extract_str(doc, [101, 100, 103, 101]);
+        if edge_s.valid == false {
+            return invalid_def();
+        }
+        let is_rise: bool = jc.bytes_eq_64(edge_s.data[0..edge_s.len], [114, 105, 115, 105, 110, 103]);               // rising
+        let is_wt: bool = jc.bytes_eq_64(edge_s.data[0..edge_s.len], [119, 104, 105, 108, 101, 45, 116, 114, 117, 101]); // while-true
+        if is_rise == false && is_wt == false {
+            return invalid_def();
+        }
+        return AutoDef {
+            valid: true,
+            name_len: nm.len,
+            name: nm.data,
+            aid: aid,
+            revision: rev,
+            lifecycle: lc_code,
+            trig_kind: 1,
+            sched_kind: 0,
+            p1: 0,
+            p2: 0,
+            cadence_ms: cad_j.value,
+            edge: select(is_rise, 0, 1),
+            misfire: mf_code,
+            catchup_bound: cbound,
+            history_bound: hbound,
+            expires_ms: exp_ms,
+            created_ms: cr_ms,
+            updated_ms: up_ms,
+            authorized: is_auth
+        };
+    }
+
+    // Schedule trigger: "schedule_kind" ("one-shot"|"interval"|"daily-utc"|"daily-local")
+    let sk_str: jc.JsonStr = jc.json_extract_str(doc, [115, 99, 104, 101, 100, 117, 108, 101, 95, 107, 105, 110, 100]);
+    if sk_str.valid == false {
+        return invalid_def();
+    }
+    if jc.bytes_eq_64(sk_str.data[0..sk_str.len], [111, 110, 101, 45, 115, 104, 111, 116]) { // one-shot
+        let at_j: jc.JsonInt = jc.json_extract_i64(doc, [97, 116, 95, 109, 115]);
+        if at_j.valid == false || at_j.value < 0 {
+            return invalid_def();
+        }
+        return AutoDef {
+            valid: true, name_len: nm.len, name: nm.data, aid: aid,
+            revision: rev, lifecycle: lc_code, trig_kind: 0, sched_kind: 0,
+            p1: at_j.value, p2: 1, cadence_ms: 0, edge: 0,
+            misfire: mf_code, catchup_bound: cbound, history_bound: hbound,
+            expires_ms: exp_ms, created_ms: cr_ms, updated_ms: up_ms, authorized: is_auth
+        };
+    }
+    if jc.bytes_eq_64(sk_str.data[0..sk_str.len], [105, 110, 116, 101, 114, 118, 97, 108]) { // interval
+        let anc_j: jc.JsonInt = jc.json_extract_i64(doc, [97, 110, 99, 104, 111, 114, 95, 109, 115]);
+        let per_j: jc.JsonInt = jc.json_extract_i64(doc, [112, 101, 114, 105, 111, 100, 95, 109, 115]);
+        if anc_j.valid == false || anc_j.value < 0 || per_j.valid == false || per_j.value <= 0 {
+            return invalid_def();
+        }
+        return AutoDef {
+            valid: true, name_len: nm.len, name: nm.data, aid: aid,
+            revision: rev, lifecycle: lc_code, trig_kind: 0, sched_kind: 1,
+            p1: anc_j.value, p2: per_j.value, cadence_ms: 0, edge: 0,
+            misfire: mf_code, catchup_bound: cbound, history_bound: hbound,
+            expires_ms: exp_ms, created_ms: cr_ms, updated_ms: up_ms, authorized: is_auth
+        };
+    }
+    if jc.bytes_eq_64(sk_str.data[0..sk_str.len], [100, 97, 105, 108, 121, 45, 117, 116, 99]) { // daily-utc
+        let hr_j: jc.JsonInt = jc.json_extract_i64(doc, [104, 111, 117, 114]);
+        let mn_j: jc.JsonInt = jc.json_extract_i64(doc, [109, 105, 110, 117, 116, 101]);
+        if hr_j.valid == false || hr_j.value < 0 || hr_j.value > 23 || mn_j.valid == false || mn_j.value < 0 || mn_j.value > 59 {
+            return invalid_def();
+        }
+        let tod: i64 = (hr_j.value * 60 +% mn_j.value) * 60000;
+        return AutoDef {
+            valid: true, name_len: nm.len, name: nm.data, aid: aid,
+            revision: rev, lifecycle: lc_code, trig_kind: 0, sched_kind: 2,
+            p1: tod, p2: 0, cadence_ms: 0, edge: 0,
+            misfire: mf_code, catchup_bound: cbound, history_bound: hbound,
+            expires_ms: exp_ms, created_ms: cr_ms, updated_ms: up_ms, authorized: is_auth
+        };
+    }
+    // daily-local is explicitly unsupported natively (AUTO-LP2: no IANA tzdata)
+    return invalid_def();
+}
+
+fn serialize_def_json(d: AutoDef) -> (result: [byte; up_to 1024]) {
+    let w0: bw.ByteWriter = bw.open();
+    // {"schema_version":"mncs.automation-definition/1","name":"
+    let w1: bw.ByteWriter = bw.append(w0, [123, 34, 115, 99, 104, 101, 109, 97, 95, 118, 101, 114, 115, 105, 111, 110, 34, 58, 34, 109, 110, 99, 115, 46, 97, 117, 116, 111, 109, 97, 116, 105, 111, 110, 45, 100, 101, 102, 105, 110, 105, 116, 105, 111, 110, 47, 49, 34, 44, 34, 110, 97, 109, 101, 34, 58, 34]);
+    let w2: bw.ByteWriter = bw.append(w1, d.name[0..d.name_len]);
+    // ","revision":
+    let w3: bw.ByteWriter = bw.append(w2, [34, 44, 34, 114, 101, 118, 105, 115, 105, 111, 110, 34, 58]);
+    let w4: bw.ByteWriter = bw.put_u64(w3, d.revision);
+    // ,"lifecycle":"
+    let w5: bw.ByteWriter = bw.append(w4, [44, 34, 108, 105, 102, 101, 99, 121, 99, 108, 101, 34, 58, 34]);
+    let w6: bw.ByteWriter = bw.append(w5, lifecycle_name(d.lifecycle));
+    // ","trigger_kind":"
+    let w7: bw.ByteWriter = bw.append(w6, [34, 44, 34, 116, 114, 105, 103, 103, 101, 114, 95, 107, 105, 110, 100, 34, 58, 34]);
+    let w8: bw.ByteWriter = select(
+        d.trig_kind == 0,
+        bw.append(w7, [115, 99, 104, 101, 100, 117, 108, 101]),
+        bw.append(w7, [119, 97, 116, 99, 104])
+    );
+    let w9: bw.ByteWriter = bw.put(w8, 34);
+    let w10: bw.ByteWriter = serialize_trigger_fields(w9, d);
+    // ,"misfire":"
+    let w11: bw.ByteWriter = bw.append(w10, [44, 34, 109, 105, 115, 102, 105, 114, 101, 34, 58, 34]);
+    let w12: bw.ByteWriter = bw.append(w11, misfire_name(d.misfire));
+    // ","catchup_bound":
+    let w13: bw.ByteWriter = bw.append(w12, [34, 44, 34, 99, 97, 116, 99, 104, 117, 112, 95, 98, 111, 117, 110, 100, 34, 58]);
+    let w14: bw.ByteWriter = bw.put_u64(w13, d.catchup_bound);
+    // ,"history_bound":
+    let w15: bw.ByteWriter = bw.append(w14, [44, 34, 104, 105, 115, 116, 111, 114, 121, 95, 98, 111, 117, 110, 100, 34, 58]);
+    let w16: bw.ByteWriter = bw.put_u64(w15, d.history_bound);
+    // ,"expires_ms":
+    let w17: bw.ByteWriter = bw.append(w16, [44, 34, 101, 120, 112, 105, 114, 101, 115, 95, 109, 115, 34, 58]);
+    let w18: bw.ByteWriter = bw.put_i64(w17, d.expires_ms);
+    // ,"created_ms":
+    let w19: bw.ByteWriter = bw.append(w18, [44, 34, 99, 114, 101, 97, 116, 101, 100, 95, 109, 115, 34, 58]);
+    let w20: bw.ByteWriter = bw.put_i64(w19, d.created_ms);
+    // ,"updated_ms":
+    let w21: bw.ByteWriter = bw.append(w20, [44, 34, 117, 112, 100, 97, 116, 101, 100, 95, 109, 115, 34, 58]);
+    let w22: bw.ByteWriter = bw.put_i64(w21, d.updated_ms);
+    // ,"authorized":
+    let w23: bw.ByteWriter = bw.append(w22, [44, 34, 97, 117, 116, 104, 111, 114, 105, 122, 101, 100, 34, 58]);
+    let w24: bw.ByteWriter = select(
+        d.authorized,
+        bw.append(w23, [116, 114, 117, 101]),
+        bw.append(w23, [102, 97, 108, 115, 101])
+    );
+    let w25: bw.ByteWriter = bw.append(w24, [125, 10]);
+    return bw.finish(w25);
+}
+
+fn misfire_name(code: u64) -> (result: [byte; up_to 16]) {
+    if code == 0 { return [102, 105, 114, 101, 45, 110, 111, 119]; }
+    if code == 1 { return [115, 107, 105, 112]; }
+    if code == 2 { return [99, 97, 116, 99, 104, 45, 117, 112]; }
+    return [109, 97, 114, 107, 45, 109, 105, 115, 115, 101, 100];
+}
+
+fn serialize_trigger_fields(w: bw.ByteWriter, d: AutoDef) -> (result: bw.ByteWriter) {
+    if d.trig_kind == 1 {
+        // ,"cadence_ms":
+        let w1: bw.ByteWriter = bw.append(w, [44, 34, 99, 97, 100, 101, 110, 99, 101, 95, 109, 115, 34, 58]);
+        let w2: bw.ByteWriter = bw.put_i64(w1, d.cadence_ms);
+        // ,"edge":"
+        let w3: bw.ByteWriter = bw.append(w2, [44, 34, 101, 100, 103, 101, 34, 58, 34]);
+        let w4: bw.ByteWriter = select(
+            d.edge == 0,
+            bw.append(w3, [114, 105, 115, 105, 110, 103]),
+            bw.append(w3, [119, 104, 105, 108, 101, 45, 116, 114, 117, 101])
+        );
+        return bw.put(w4, 34);
+    }
+    if d.sched_kind == 0 {
+        // ,"schedule_kind":"one-shot","at_ms":
+        let w1: bw.ByteWriter = bw.append(w, [44, 34, 115, 99, 104, 101, 100, 117, 108, 101, 95, 107, 105, 110, 100, 34, 58, 34, 111, 110, 101, 45, 115, 104, 111, 116, 34, 44, 34, 97, 116, 95, 109, 115, 34, 58]);
+        return bw.put_i64(w1, d.p1);
+    }
+    if d.sched_kind == 1 {
+        // ,"schedule_kind":"interval","anchor_ms":
+        let w1: bw.ByteWriter = bw.append(w, [44, 34, 115, 99, 104, 101, 100, 117, 108, 101, 95, 107, 105, 110, 100, 34, 58, 34, 105, 110, 116, 101, 114, 118, 97, 108, 34, 44, 34, 97, 110, 99, 104, 111, 114, 95, 109, 115, 34, 58]);
+        let w2: bw.ByteWriter = bw.put_i64(w1, d.p1);
+        // ,"period_ms":
+        let w3: bw.ByteWriter = bw.append(w2, [44, 34, 112, 101, 114, 105, 111, 100, 95, 109, 115, 34, 58]);
+        return bw.put_i64(w3, d.p2);
+    }
+    // daily-utc: ,"schedule_kind":"daily-utc","hour":
+    let hr: i64 = d.p1 / 3600000;
+    let mn: i64 = (d.p1 % 3600000) / 60000;
+    let w1: bw.ByteWriter = bw.append(w, [44, 34, 115, 99, 104, 101, 100, 117, 108, 101, 95, 107, 105, 110, 100, 34, 58, 34, 100, 97, 105, 108, 121, 45, 117, 116, 99, 34, 44, 34, 104, 111, 117, 114, 34, 58]);
+    let w2: bw.ByteWriter = bw.put_i64(w1, hr);
+    // ,"minute":
+    let w3: bw.ByteWriter = bw.append(w2, [44, 34, 109, 105, 110, 117, 116, 101, 34, 58]);
+    return bw.put_i64(w3, mn);
+}
+
+fn fresh_state(rev: u64) -> (result: AutoState) {
+    return AutoState {
+        exists: true,
+        definition_revision: rev,
+        prev_seq: 0,
+        last_at_ms: 0,
+        last_eval_ms: 0,
+        last_condition: 0,
+        wakeup_ms: 0,
+        has_pending: false,
+        pending_seq: 0,
+        pending_started_ms: 0,
+        blocked: false
+    };
+}
+
+fn parse_state_json(doc: [byte; up_to 1024]) -> (result: AutoState) {
+    if jc.json_is_object(doc) == false {
+        return AutoState {
+            exists: false, definition_revision: 1, prev_seq: 0, last_at_ms: 0,
+            last_eval_ms: 0, last_condition: 0, wakeup_ms: 0,
+            has_pending: false, pending_seq: 0, pending_started_ms: 0, blocked: false
+        };
+    }
+    let rev: jc.JsonInt = jc.json_extract_i64(doc, [100, 101, 102, 105, 110, 105, 116, 105, 111, 110, 95, 114, 101, 118, 105, 115, 105, 111, 110]);
+    let ps: jc.JsonInt = jc.json_extract_i64(doc, [112, 114, 101, 118, 95, 115, 101, 113]);
+    let la: jc.JsonInt = jc.json_extract_i64(doc, [108, 97, 115, 116, 95, 97, 116, 95, 109, 115]);
+    let le: jc.JsonInt = jc.json_extract_i64(doc, [108, 97, 115, 116, 95, 101, 118, 97, 108, 95, 109, 115]);
+    let lc: jc.JsonInt = jc.json_extract_i64(doc, [108, 97, 115, 116, 95, 99, 111, 110, 100, 105, 116, 105, 111, 110]);
+    let wu: jc.JsonInt = jc.json_extract_i64(doc, [119, 97, 107, 101, 117, 112, 95, 109, 115]);
+    let hp: jc.JsonBool = jc.json_extract_bool(doc, [104, 97, 115, 95, 112, 101, 110, 100, 105, 110, 103]);
+    let pseq: jc.JsonInt = jc.json_extract_i64(doc, [112, 101, 110, 100, 105, 110, 103, 95, 115, 101, 113]);
+    let pms: jc.JsonInt = jc.json_extract_i64(doc, [112, 101, 110, 100, 105, 110, 103, 95, 115, 116, 97, 114, 116, 101, 100, 95, 109, 115]);
+    let blk: jc.JsonBool = jc.json_extract_bool(doc, [98, 108, 111, 99, 107, 101, 100]);
+    return AutoState {
+        exists: true,
+        definition_revision: select(rev.valid && rev.value >= 1, rev.value as u64, 1),
+        prev_seq: select(ps.valid && ps.value >= 0, ps.value as u64, 0),
+        last_at_ms: select(la.valid, la.value, 0),
+        last_eval_ms: select(le.valid, le.value, 0),
+        last_condition: select(lc.valid && lc.value >= 0, lc.value as u64, 0),
+        wakeup_ms: select(wu.valid, wu.value, 0),
+        has_pending: select(hp.valid, hp.value, false),
+        pending_seq: select(pseq.valid && pseq.value >= 0, pseq.value as u64, 0),
+        pending_started_ms: select(pms.valid, pms.value, 0),
+        blocked: select(blk.valid, blk.value, false)
+    };
+}
+
+fn serialize_state_json(aid: [byte; 13], s: AutoState) -> (result: [byte; up_to 1024]) {
+    let w0: bw.ByteWriter = bw.open();
+    // {"schema_version":"mncs.automation-state/1","automation":"
+    let w1: bw.ByteWriter = bw.append(w0, [123, 34, 115, 99, 104, 101, 109, 97, 95, 118, 101, 114, 115, 105, 111, 110, 34, 58, 34, 109, 110, 99, 115, 46, 97, 117, 116, 111, 109, 97, 116, 105, 111, 110, 45, 115, 116, 97, 116, 101, 47, 49, 34, 44, 34, 97, 117, 116, 111, 109, 97, 116, 105, 111, 110, 34, 58, 34]);
+    let w2: bw.ByteWriter = bw.append(w1, aid[0..13]);
+    // ","definition_revision":
+    let w3: bw.ByteWriter = bw.append(w2, [34, 44, 34, 100, 101, 102, 105, 110, 105, 116, 105, 111, 110, 95, 114, 101, 118, 105, 115, 105, 111, 110, 34, 58]);
+    let w4: bw.ByteWriter = bw.put_u64(w3, s.definition_revision);
+    // ,"prev_seq":
+    let w5: bw.ByteWriter = bw.append(w4, [44, 34, 112, 114, 101, 118, 95, 115, 101, 113, 34, 58]);
+    let w6: bw.ByteWriter = bw.put_u64(w5, s.prev_seq);
+    // ,"last_at_ms":
+    let w7: bw.ByteWriter = bw.append(w6, [44, 34, 108, 97, 115, 116, 95, 97, 116, 95, 109, 115, 34, 58]);
+    let w8: bw.ByteWriter = bw.put_i64(w7, s.last_at_ms);
+    // ,"last_eval_ms":
+    let w9: bw.ByteWriter = bw.append(w8, [44, 34, 108, 97, 115, 116, 95, 101, 118, 97, 108, 95, 109, 115, 34, 58]);
+    let w10: bw.ByteWriter = bw.put_i64(w9, s.last_eval_ms);
+    // ,"last_condition":
+    let w11: bw.ByteWriter = bw.append(w10, [44, 34, 108, 97, 115, 116, 95, 99, 111, 110, 100, 105, 116, 105, 111, 110, 34, 58]);
+    let w12: bw.ByteWriter = bw.put_u64(w11, s.last_condition);
+    // ,"wakeup_ms":
+    let w13: bw.ByteWriter = bw.append(w12, [44, 34, 119, 97, 107, 101, 117, 112, 95, 109, 115, 34, 58]);
+    let w14: bw.ByteWriter = bw.put_i64(w13, s.wakeup_ms);
+    // ,"has_pending":
+    let w15: bw.ByteWriter = bw.append(w14, [44, 34, 104, 97, 115, 95, 112, 101, 110, 100, 105, 110, 103, 34, 58]);
+    let w16: bw.ByteWriter = select(s.has_pending, bw.append(w15, [116, 114, 117, 101]), bw.append(w15, [102, 97, 108, 115, 101]));
+    // ,"pending_seq":
+    let w17: bw.ByteWriter = bw.append(w16, [44, 34, 112, 101, 110, 100, 105, 110, 103, 95, 115, 101, 113, 34, 58]);
+    let w18: bw.ByteWriter = bw.put_u64(w17, s.pending_seq);
+    // ,"pending_started_ms":
+    let w19: bw.ByteWriter = bw.append(w18, [44, 34, 112, 101, 110, 100, 105, 110, 103, 95, 115, 116, 97, 114, 116, 101, 100, 95, 109, 115, 34, 58]);
+    let w20: bw.ByteWriter = bw.put_i64(w19, s.pending_started_ms);
+    // ,"blocked":
+    let w21: bw.ByteWriter = bw.append(w20, [44, 34, 98, 108, 111, 99, 107, 101, 100, 34, 58]);
+    let w22: bw.ByteWriter = select(s.blocked, bw.append(w21, [116, 114, 117, 101]), bw.append(w21, [102, 97, 108, 115, 101]));
+    let w23: bw.ByteWriter = bw.append(w22, [125, 10]);
+    return bw.finish(w23);
+}

@@ -1,10 +1,16 @@
 # Agent and contributor contract
 
 - Prefer `mncs-language` for workflow/runtime implementation.
-- Automation semantics live in `native/mncs/automation/`; the host
-  (`tools/automation/`) is transport only (clocks, tzdata, filesystem,
-  subprocess). Never re-derive a schedule, edge, or firing decision in
-  host code — call native `evaluate_tick` and persist what it returns.
+- Automation semantics live in `native/mncs/automation/`, and Gen-10 native
+  applications live in `apps/` + `programs/` (`apps/mncs-automation.json`,
+  `apps/mncs-automation-reconcile.json`, `apps/mncs-automation-coherence.json`,
+  `apps/mncs-automation-resource.json`). The retained Python host layer
+  (`tools/automation/`, `tools/mncs_automation.py`, `tools/reconcile.py`,
+  `tools/coherence_provider.py`) is transport only (cross-process `flock`,
+  IANA `tzdata`, >1024-byte I/O, timed sleep, and Forge `ProviderArtifact`
+  integration — see `native-userland-status.json` and `docs/LANGUAGE_PRESSURES.md`).
+  Never re-derive a schedule, edge, or firing decision in host code — call
+  native `evaluate_tick` and persist what it returns.
 - Time is always injectable: production reads the wall clock once per
   pass; tests pass `--now-ms`. No `now()` calls inside decision paths.
 - Permissions/capabilities are explicit; credentials remain opaque and least-privilege.

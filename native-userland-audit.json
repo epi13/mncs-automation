@@ -1,0 +1,21 @@
+{
+  "schema_version": "mncs.native-userland-audit/1",
+  "repository": "mncs-automation",
+  "audited_at": "2026-12-27",
+  "baseline_revision": "041352a805ebed0706befb7d9599263dbf027f76",
+  "verdict": "PARTIAL",
+  "summary": {
+    "native_mncs_modules": 11,
+    "native_mncs_programs": 4,
+    "native_app_descriptors": 4,
+    "native_tests_passed": 83,
+    "retained_python_operational_files": 14,
+    "retained_python_test_files": 3,
+    "language_pressures_recorded": 6
+  },
+  "honest_boundaries": [
+    "All scheduling, trigger, watch-edge, misfire, resource-headroom, reconcile, projection-gate, adopt, revisit, and coherence-routing decisions execute natively in MNCS-Lang.",
+    "Four Gen-10 native applications provide real disk-backed persistence (fs_durable), real wall-clock reads (clock_read), real SHA-256 automation_id, and real external target invocation (std.process).",
+    "Python transport under tools/ is intentionally retained under controlled retention because MNCS-Lang/platform currently lacks cross-process flock (AUTO-LP1), IANA tzdata (AUTO-LP2), >1024B app stdin/stdout & nested fs_root directories (AUTO-LP3), clock sleep (AUTO-LP4), dynamic multi-exe/O_NOFOLLOW fstat (AUTO-LP5), and native Forge ProviderArtifact loading (AUTO-LP6)."
+  ]
+}

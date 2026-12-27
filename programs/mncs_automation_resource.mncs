@@ -1,0 +1,198 @@
+mncs 0.19;
+
+// Gen-10 native resource-headroom evaluation application (`mncs-automation-resource`).
+//
+// Implements `automation-resource-headroom-evaluation/1` natively:
+// - Reads a System Monitor JSON sample from stdin (`mncs.system-monitor.snapshot.v1`
+//   or `mncs.system-monitor.resource-sample.v1`).
+// - Validates exact Monitor/Forge provenance (schema, observed_at, host
+//   memory_available_bytes, execution_records schema, exact measurement_execution,
+//   source == "forge_receipt", exact measurement_subject_identity,
+//   resource_envelope.declared == true, memory_max_bytes, cgroup_memory_peak_bytes).
+// - Reads wall clock ONCE via `clock_read()` when `--now-ms` is omitted.
+// - Calls authoritative native `mncs.automation.evaluation.v1::evaluate_resource_headroom`.
+// - Never mutates scheduler state and never itself authorizes execution.
+module mncs.automation.app.resource.v1;
+
+use mncs.std.application.v1 as app;
+use mncs.std.byte_writer.v1 as bw;
+use mncs.std.decimal.v1 as dec;
+use mncs.automation.json_codec.v1 as jc;
+use mncs.automation.evaluation.v1 as eval;
+
+fn cond_name(c: u64) -> (result: [byte; up_to 16]) {
+    if c == 0 { return [102, 97, 108, 115, 101]; }
+    if c == 1 { return [116, 114, 117, 101]; }
+    return [117, 110, 107, 110, 111, 119, 110];
+}
+
+fn status_name(c: u64) -> (result: [byte; up_to 16]) {
+    if c == 1 { return [114, 101, 97, 100, 121]; }
+    if c == 0 { return [100, 101, 102, 101, 114]; }
+    return [117, 110, 107, 110, 111, 119, 110];
+}
+
+fn reason_name(r: u64) -> (result: [byte; up_to 48]) {
+    if r == 0 { return [114, 101, 115, 111, 117, 114, 99, 101, 45, 104, 101, 97, 100, 114, 111, 111, 109, 45, 105, 110, 112, 117, 116, 45, 105, 110, 118, 97, 108, 105, 100]; }
+    if r == 1 { return [109, 111, 110, 105, 116, 111, 114, 45, 111, 98, 115, 101, 114, 118, 97, 116, 105, 111, 110, 45, 105, 110, 45, 102, 117, 116, 117, 114, 101]; }
+    if r == 2 { return [109, 111, 110, 105, 116, 111, 114, 45, 111, 98, 115, 101, 114, 118, 97, 116, 105, 111, 110, 45, 115, 116, 97, 108, 101, 45, 111, 114, 45, 105, 110, 45, 102, 117, 116, 117, 114, 101]; }
+    if r == 3 { return [112, 114, 101, 118, 105, 111, 117, 115, 45, 109, 101, 97, 115, 117, 114, 101, 109, 101, 110, 116, 45, 101, 120, 99, 101, 101, 100, 101, 100, 45, 101, 110, 118, 101, 108, 111, 112, 101]; }
+    if r == 4 { return [99, 117, 114, 114, 101, 110, 116, 45, 104, 111, 115, 116, 45, 104, 101, 97, 100, 114, 111, 111, 109, 45, 105, 110, 115, 117, 102, 102, 105, 99, 105, 101, 110, 116]; }
+    if r == 5 { return [114, 101, 115, 111, 117, 114, 99, 101, 45, 104, 101, 97, 100, 114, 111, 111, 109, 45, 115, 117, 102, 102, 105, 99, 105, 101, 110, 116]; }
+    return [97, 117, 116, 111, 109, 97, 116, 105, 111, 110, 45, 114, 101, 115, 111, 117, 114, 99, 101, 45, 114, 101, 97, 115, 111, 110, 45, 117, 110, 107, 110, 111, 119, 110];
+}
+
+fn emit_unknown(reason: [byte; up_to 64]) -> (result: app.ApplicationExit) {
+    let w0: bw.ByteWriter = bw.open();
+    let w1: bw.ByteWriter = bw.append(w0, [123, 34, 115, 99, 104, 101, 109, 97, 95, 118, 101, 114, 115, 105, 111, 110, 34, 58, 34, 109, 110, 99, 115, 46, 97, 117, 116, 111, 109, 97, 116, 105, 111, 110, 46, 114, 101, 115, 111, 117, 114, 99, 101, 45, 104, 101, 97, 100, 114, 111, 111, 109, 45, 101, 118, 97, 108, 117, 97, 116, 105, 111, 110, 47, 49, 34, 44, 34, 99, 111, 110, 100, 105, 116, 105, 111, 110, 34, 58, 34, 117, 110, 107, 110, 111, 119, 110, 34, 44, 34, 99, 111, 110, 100, 105, 116, 105, 111, 110, 95, 118, 97, 108, 117, 101, 34, 58, 50, 44, 34, 101, 118, 105, 100, 101, 110, 99, 101, 34, 58, 123, 34, 107, 105, 110, 100, 34, 58, 34, 114, 101, 115, 111, 117, 114, 99, 101, 45, 104, 101, 97, 100, 114, 111, 111, 109, 34, 44, 34, 115, 116, 97, 116, 117, 115, 34, 58, 34, 117, 110, 107, 110, 111, 119, 110, 34, 44, 34, 114, 101, 97, 115, 111, 110, 34, 58, 34]);
+    let w2: bw.ByteWriter = bw.append(w1, reason);
+    let w3: bw.ByteWriter = bw.append(w2, [34, 125, 125, 10]);
+    return app.success(bw.finish(w3));
+}
+
+fn parse_arg_i64(arg: [byte; up_to 1024]) -> (result: i64) {
+    let st: dec.DecimalState = dec.parse_u64(arg);
+    if dec.accepted(st) == false {
+        return 0 -% 1;
+    }
+    return st.value as i64;
+}
+
+fn resolve_now_ms(ctx: app.ApplicationContext) -> (result: i64)
+    capability clock_cap
+    effect clock_read authorized_by clock_cap
+{
+    if ctx.argv.len >= 7 {
+        if jc.bytes_eq_1024(ctx.argv[6], [99, 108, 111, 99, 107]) {
+            return clock_read() as i64;
+        }
+        return parse_arg_i64(ctx.argv[6]);
+    }
+    return clock_read() as i64;
+}
+
+fn main(ctx: app.ApplicationContext) -> (result: app.ApplicationExit)
+    capability clock_cap
+    effect clock_read authorized_by clock_cap
+{
+    // Positional argv:
+    //   argv[0]: measurement_execution
+    //   argv[1]: measurement_subject_identity
+    //   argv[2]: requested_memory_bytes
+    //   argv[3]: measurement_scale_percent
+    //   argv[4]: minimum_host_headroom_bytes
+    //   argv[5]: max_age_ms
+    //   argv[6]: optional now_ms (if omitted or "clock", reads wall clock once via clock_read())
+    if ctx.argv.len < 6 {
+        return app.failure([117, 115, 97, 103, 101, 58, 32, 109, 110, 99, 115, 45, 97, 117, 116, 111, 109, 97, 116, 105, 111, 110, 45, 114, 101, 115, 111, 117, 114, 99, 101, 32, 60, 101, 120, 101, 99, 62, 32, 60, 115, 117, 98, 106, 62, 32, 60, 114, 101, 113, 95, 98, 121, 116, 101, 115, 62, 32, 60, 115, 99, 97, 108, 101, 95, 112, 99, 116, 62, 32, 60, 109, 105, 110, 95, 104, 101, 97, 100, 114, 111, 111, 109, 62, 32, 60, 109, 97, 120, 95, 97, 103, 101, 95, 109, 115, 62, 32, 91, 110, 111, 119, 95, 109, 115, 124, 99, 108, 111, 99, 107, 93, 10], 2);
+    }
+    let want_exec: [byte; up_to 1024] = ctx.argv[0];
+    let want_subj: [byte; up_to 1024] = ctx.argv[1];
+    let req_bytes: i64 = parse_arg_i64(ctx.argv[2]);
+    let scale_pct: i64 = parse_arg_i64(ctx.argv[3]);
+    let min_headroom: i64 = parse_arg_i64(ctx.argv[4]);
+    let max_age_ms: i64 = parse_arg_i64(ctx.argv[5]);
+    let now_ms: i64 = resolve_now_ms(ctx);
+
+    if req_bytes < 0 || scale_pct < 0 || min_headroom < 0 || max_age_ms < 0 || now_ms < 0 {
+        return emit_unknown([97, 117, 116, 111, 109, 97, 116, 105, 111, 110, 45, 114, 101, 115, 111, 117, 114, 99, 101, 45, 105, 110, 112, 117, 116, 45, 105, 110, 118, 97, 108, 105, 100]);
+    }
+
+    let doc: [byte; up_to 1024] = ctx.stdin;
+    if jc.json_is_object(doc) == false {
+        return emit_unknown([109, 111, 110, 105, 116, 111, 114, 45, 112, 114, 111, 106, 101, 99, 116, 105, 111, 110, 45, 109, 97, 108, 102, 111, 114, 109, 101, 100]);
+    }
+
+    let schema: jc.JsonStr = jc.json_extract_str(doc, [115, 99, 104, 101, 109, 97]);
+    if schema.valid == false {
+        return emit_unknown([117, 110, 101, 120, 112, 101, 99, 116, 101, 100, 45, 109, 111, 110, 105, 116, 111, 114, 45, 115, 110, 97, 112, 115, 104, 111, 116, 45, 115, 99, 104, 101, 109, 97]);
+    }
+    let is_snap: bool = jc.bytes_eq_64(schema.data[0..schema.len], [109, 110, 99, 115, 46, 115, 121, 115, 116, 101, 109, 45, 109, 111, 110, 105, 116, 111, 114, 46, 115, 110, 97, 112, 115, 104, 111, 116, 46, 118, 49]);
+    let is_sample: bool = jc.bytes_eq_64(schema.data[0..schema.len], [109, 110, 99, 115, 46, 115, 121, 115, 116, 101, 109, 45, 109, 111, 110, 105, 116, 111, 114, 46, 114, 101, 115, 111, 117, 114, 99, 101, 45, 115, 97, 109, 112, 108, 101, 46, 118, 49]);
+    if is_snap == false && is_sample == false {
+        return emit_unknown([117, 110, 101, 120, 112, 101, 99, 116, 101, 100, 45, 109, 111, 110, 105, 116, 111, 114, 45, 115, 110, 97, 112, 115, 104, 111, 116, 45, 115, 99, 104, 101, 109, 97]);
+    }
+
+    if is_sample {
+        let mem_st: jc.JsonStr = jc.json_extract_str(doc, [109, 101, 109, 111, 114, 121, 95, 97, 118, 97, 105, 108, 97, 98, 108, 101, 95, 115, 116, 97, 116, 117, 115]);
+        if mem_st.valid == false || jc.bytes_eq_64(mem_st.data[0..mem_st.len], [111, 98, 115, 101, 114, 118, 101, 100]) == false {
+            return emit_unknown([104, 111, 115, 116, 45, 109, 101, 109, 111, 114, 121, 45, 97, 118, 97, 105, 108, 97, 98, 105, 108, 105, 116, 121, 45, 110, 111, 116, 45, 111, 98, 115, 101, 114, 118, 101, 100]);
+        }
+    }
+
+    let obs_at: jc.JsonInt = jc.json_extract_i64(doc, [111, 98, 115, 101, 114, 118, 101, 100, 95, 97, 116]);
+    if obs_at.valid == false || obs_at.value < 0 {
+        return emit_unknown([109, 111, 110, 105, 116, 111, 114, 45, 111, 98, 115, 101, 114, 118, 97, 116, 105, 111, 110, 45, 116, 105, 109, 101, 45, 117, 110, 97, 118, 97, 105, 108, 97, 98, 108, 101]);
+    }
+
+    let avail: jc.JsonInt = jc.json_extract_i64(doc, [109, 101, 109, 111, 114, 121, 95, 97, 118, 97, 105, 108, 97, 98, 108, 101, 95, 98, 121, 116, 101, 115]);
+    if avail.valid == false || avail.value < 0 {
+        return emit_unknown([104, 111, 115, 116, 45, 109, 101, 109, 111, 114, 121, 45, 97, 118, 97, 105, 108, 97, 98, 105, 108, 105, 116, 121, 45, 117, 110, 97, 118, 97, 105, 108, 97, 98, 108, 101]);
+    }
+
+    let exec_str: jc.JsonStr = jc.json_extract_str(doc, [101, 120, 101, 99, 117, 116, 105, 111, 110]);
+    if exec_str.valid == false || jc.bytes_eq_1024(exec_str.data[0..exec_str.len], want_exec) == false {
+        return emit_unknown([109, 101, 97, 115, 117, 114, 101, 109, 101, 110, 116, 45, 101, 120, 101, 99, 117, 116, 105, 111, 110, 45, 109, 105, 115, 115, 105, 110, 103, 45, 111, 114, 45, 97, 109, 98, 105, 103, 117, 111, 117, 115]);
+    }
+
+    let src_str: jc.JsonStr = jc.json_extract_str(doc, [115, 111, 117, 114, 99, 101]);
+    if src_str.valid == false || jc.bytes_eq_64(src_str.data[0..src_str.len], [102, 111, 114, 103, 101, 95, 114, 101, 99, 101, 105, 112, 116]) == false {
+        return emit_unknown([109, 101, 97, 115, 117, 114, 101, 109, 101, 110, 116, 45, 105, 115, 45, 110, 111, 116, 45, 97, 45, 102, 111, 114, 103, 101, 45, 114, 101, 99, 101, 105, 112, 116]);
+    }
+
+    let subj_str: jc.JsonStr = jc.json_extract_str(doc, [115, 117, 98, 106, 101, 99, 116, 95, 105, 100, 101, 110, 116, 105, 116, 121]);
+    if subj_str.valid == false || jc.bytes_eq_1024(subj_str.data[0..subj_str.len], want_subj) == false {
+        return emit_unknown([109, 101, 97, 115, 117, 114, 101, 109, 101, 110, 116, 45, 115, 117, 98, 106, 101, 99, 116, 45, 105, 100, 101, 110, 116, 105, 116, 121, 45, 109, 105, 115, 109, 97, 116, 99, 104]);
+    }
+
+    let decl: jc.JsonBool = jc.json_extract_bool(doc, [100, 101, 99, 108, 97, 114, 101, 100]);
+    if decl.valid == false || decl.value == false {
+        return emit_unknown([102, 111, 114, 103, 101, 45, 114, 101, 115, 111, 117, 114, 99, 101, 45, 101, 110, 118, 101, 108, 111, 112, 101, 45, 117, 110, 97, 118, 97, 105, 108, 97, 98, 108, 101]);
+    }
+
+    let mem_max: jc.JsonInt = jc.json_extract_i64(doc, [109, 101, 109, 111, 114, 121, 95, 109, 97, 120, 95, 98, 121, 116, 101, 115]);
+    if mem_max.valid == false || mem_max.value <= 0 {
+        return emit_unknown([102, 111, 114, 103, 101, 45, 109, 101, 109, 111, 114, 121, 45, 101, 110, 118, 101, 108, 111, 112, 101, 45, 117, 110, 97, 118, 97, 105, 108, 97, 98, 108, 101]);
+    }
+
+    let peak: jc.JsonInt = jc.json_extract_i64(doc, [99, 103, 114, 111, 117, 112, 95, 109, 101, 109, 111, 114, 121, 95, 112, 101, 97, 107, 95, 98, 121, 116, 101, 115]);
+    if peak.valid == false || peak.value < 0 {
+        return emit_unknown([102, 111, 114, 103, 101, 45, 109, 101, 109, 111, 114, 121, 45, 109, 101, 97, 115, 117, 114, 101, 109, 101, 110, 116, 45, 117, 110, 97, 118, 97, 105, 108, 97, 98, 108, 101]);
+    }
+
+    let d: eval.ResourceHeadroomDecision = eval.evaluate_resource_headroom(
+        obs_at.value,
+        now_ms,
+        max_age_ms,
+        avail.value,
+        mem_max.value,
+        peak.value,
+        req_bytes,
+        scale_pct,
+        min_headroom
+    );
+
+    let w0: bw.ByteWriter = bw.open();
+    let w1: bw.ByteWriter = bw.append(w0, [123, 34, 115, 99, 104, 101, 109, 97, 95, 118, 101, 114, 115, 105, 111, 110, 34, 58, 34, 109, 110, 99, 115, 46, 97, 117, 116, 111, 109, 97, 116, 105, 111, 110, 46, 114, 101, 115, 111, 117, 114, 99, 101, 45, 104, 101, 97, 100, 114, 111, 111, 109, 45, 101, 118, 97, 108, 117, 97, 116, 105, 111, 110, 47, 49, 34, 44, 34, 99, 111, 110, 100, 105, 116, 105, 111, 110, 34, 58, 34]);
+    let w2: bw.ByteWriter = bw.append(w1, cond_name(d.condition));
+    let w3: bw.ByteWriter = bw.append(w2, [34, 44, 34, 99, 111, 110, 100, 105, 116, 105, 111, 110, 95, 118, 97, 108, 117, 101, 34, 58]);
+    let w4: bw.ByteWriter = bw.put_u64(w3, d.condition);
+    let w5: bw.ByteWriter = bw.append(w4, [44, 34, 101, 118, 105, 100, 101, 110, 99, 101, 34, 58, 123, 34, 107, 105, 110, 100, 34, 58, 34, 114, 101, 115, 111, 117, 114, 99, 101, 45, 104, 101, 97, 100, 114, 111, 111, 109, 34, 44, 34, 115, 116, 97, 116, 117, 115, 34, 58, 34]);
+    let w6: bw.ByteWriter = bw.append(w5, status_name(d.condition));
+    let w7: bw.ByteWriter = bw.append(w6, [34, 44, 34, 114, 101, 97, 115, 111, 110, 34, 58, 34]);
+    let w8: bw.ByteWriter = bw.append(w7, reason_name(d.reason));
+    let w9: bw.ByteWriter = bw.append(w8, [34, 44, 34, 97, 103, 101, 95, 109, 115, 34, 58]);
+    let w10: bw.ByteWriter = bw.put_i64(w9, d.age_ms);
+    let w11: bw.ByteWriter = bw.append(w10, [44, 34, 115, 99, 97, 108, 101, 100, 95, 109, 101, 97, 115, 117, 114, 101, 109, 101, 110, 116, 95, 98, 121, 116, 101, 115, 34, 58]);
+    let w12: bw.ByteWriter = bw.put_i64(w11, d.scaled_measurement_bytes);
+    let w13: bw.ByteWriter = bw.append(w12, [44, 34, 114, 101, 113, 117, 105, 114, 101, 100, 95, 109, 101, 109, 111, 114, 121, 95, 98, 121, 116, 101, 115, 34, 58]);
+    let w14: bw.ByteWriter = bw.put_i64(w13, d.required_memory_bytes);
+    let w15: bw.ByteWriter = bw.append(w14, [44, 34, 116, 111, 116, 97, 108, 95, 114, 101, 113, 117, 105, 114, 101, 100, 95, 109, 101, 109, 111, 114, 121, 95, 98, 121, 116, 101, 115, 34, 58]);
+    let w16: bw.ByteWriter = bw.put_i64(w15, d.total_required_memory_bytes);
+    let w17: bw.ByteWriter = bw.append(w16, [44, 34, 114, 101, 109, 97, 105, 110, 105, 110, 103, 95, 97, 102, 116, 101, 114, 95, 105, 110, 116, 101, 110, 116, 95, 98, 121, 116, 101, 115, 34, 58]);
+    let w18: bw.ByteWriter = bw.put_i64(w17, d.remaining_after_intent_bytes);
+    let w19: bw.ByteWriter = bw.append(w18, [44, 34, 114, 101, 109, 97, 105, 110, 105, 110, 103, 95, 97, 102, 116, 101, 114, 95, 114, 101, 115, 101, 114, 118, 101, 95, 98, 121, 116, 101, 115, 34, 58]);
+    let w20: bw.ByteWriter = bw.put_i64(w19, d.remaining_after_reserve_bytes);
+    let w21: bw.ByteWriter = bw.append(w20, [125, 125, 10]);
+    return app.success(bw.finish(w21));
+}

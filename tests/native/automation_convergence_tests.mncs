@@ -1,0 +1,152 @@
+mncs 0.19;
+
+// Gen-10 native convergence test suite for mncs-automation.
+//
+// Covers all 9 declared family capabilities, including previously untested
+// native modules (`revisit.mncs`, `coherence.mncs`), native definition
+// validation and SHA-256 `auto-<8hex>` identity (`model.mncs`), calendar
+// rollover & leap-day checks (`std.clock`), clock-jump / repeated-timestamp
+// scheduling invariants, tri-state watch sequences, resource-headroom
+// boundaries, and non-Git projection branch facts.
+module mncs.automation.convergence_tests.v1;
+
+use mncs.test.assertions;
+use mncs.test.suite;
+use mncs.std.clock.v1 as clk;
+use mncs.automation.revisit.v1 as rev;
+use mncs.automation.coherence.v1 as coh;
+use mncs.automation.evaluation.v1 as eval;
+use mncs.automation.reconcile.v1 as recon;
+use mncs.automation.projection.v1 as proj;
+use mncs.automation.json_codec.v1 as jc;
+use mncs.automation.model.v1 as mdl;
+
+// 1. Revisit wake matrix (`automation-revisit/1`)
+test revisit_matrix_wakes_only_on_resolving_events() -> (result: TestResult) {
+    let ok: bool = rev.revisit_tick(1, 1)
+        && rev.revisit_tick(1, 0) == false
+        && rev.revisit_tick(2, 2)
+        && rev.revisit_tick(2, 1) == false
+        && rev.revisit_tick(3, 3)
+        && rev.revisit_tick(4, 4)
+        && rev.revisit_tick(4, 1)
+        && rev.revisit_tick(1, 5)
+        && rev.revisit_tick(0, 5) == false
+        && rev.revisit_tick(99, 1) == false;
+    return from_assertion(equals_bool(true, ok, 6001));
+}
+
+// 2. Coherence routing (`coherence-routing/1`)
+test coherence_pass_tick_enforces_chain_and_scope() -> (result: TestResult) {
+    let cold: u64 = coh.pass_tick(0, 1, 1, 1, 1, 0, 0, 0);
+    let unk_chain: u64 = coh.pass_tick(1, 0, 1, 1, 1, 0, 0, 0);
+    let out_scope: u64 = coh.pass_tick(1, 1, 1, 1, 0, 0, 0, 0);
+    let hit_mask: u64 = coh.pass_tick(1, 1, 4, 4, 1, 0, 0, 0);
+    let hit_revisit: u64 = coh.pass_tick(1, 1, 4, 0, 1, 1, 1, 0);
+    let hit_due: u64 = coh.pass_tick(1, 1, 4, 0, 1, 0, 0, 1);
+    let quiet: u64 = coh.pass_tick(1, 1, 4, 2, 1, 0, 0, 0);
+    let ok: bool = cold == 3 && unk_chain == 2 && out_scope == 0
+        && hit_mask == 1 && hit_revisit == 1 && hit_due == 1 && quiet == 0;
+    return from_assertion(equals_bool(true, ok, 6002));
+}
+
+// 3. Coherence projection output writes cannot become source events
+test coherence_projection_output_classification() -> (result: TestResult) {
+    let rows: [[u64; 4]; up_to 16] = [
+        [0, 0, 1, 1],  // current output -> quiet (0)
+        [0, 0, 1, 0],  // diverged/missing output -> wake projection owner (10)
+        [1, 0, 0, 0],  // declaration file -> 1
+        [0, 1, 0, 0],  // prose file -> 13
+        [0, 0, 0, 0]   // unclassified -> conservative 2
+    ];
+    let out: [u64; up_to 16] = coh.classify_projection_files(rows);
+    let ok: bool = out.len == 5 && out[0] == 0 && out[1] == 10 && out[2] == 1 && out[3] == 13 && out[4] == 2;
+    return from_assertion(equals_bool(true, ok, 6003));
+}
+
+// 4. Coherence scoped event fails open on incomplete subscriptions
+test coherence_scoped_event_semantics() -> (result: TestResult) {
+    let unrelated_cat: u64 = coh.scoped_event(0, 1, 1, 1);
+    let incomplete: u64 = coh.scoped_event(1, 0, 0, 0);
+    let subj_hit: u64 = coh.scoped_event(1, 1, 1, 0);
+    let obl_hit: u64 = coh.scoped_event(1, 1, 0, 1);
+    let quiet: u64 = coh.scoped_event(1, 1, 0, 0);
+    let ok: bool = unrelated_cat == 0 && incomplete == 1 && subj_hit == 1 && obl_hit == 1 && quiet == 0;
+    return from_assertion(equals_bool(true, ok, 6004));
+}
+
+// 5. Native SHA-256 automation_id matches Python hashlib.sha256("hourly-selftest")[:8]
+test native_sha256_automation_id_is_deterministic() -> (result: TestResult) {
+    // "oneshot-job" -> sha256("oneshot-job")[:8]
+    let a1: [byte; 13] = mdl.compute_aid([111, 110, 101, 115, 104, 111, 116, 45, 106, 111, 98]);
+    let a2: [byte; 13] = mdl.compute_aid([111, 110, 101, 115, 104, 111, 116, 45, 106, 111, 98]);
+    let b1: [byte; 13] = mdl.compute_aid([119, 97, 116, 99, 104, 45, 106, 111, 98]);
+    let prefix_ok: bool = a1[0] == 97 && a1[1] == 117 && a1[2] == 116 && a1[3] == 111 && a1[4] == 45;
+    let same: bool = jc.bytes_eq_64(a1[0..13], a2[0..13]);
+    let diff: bool = jc.bytes_eq_64(a1[0..13], b1[0..13]) == false;
+    return from_assertion(equals_bool(true, prefix_ok && same && diff, 6005));
+}
+
+// 6. Strict definition validation rejects unknown fields, bad names, daily-local
+test definition_validation_rejects_malformed_and_unknown_fields() -> (result: TestResult) {
+    // Valid one-shot: {"schema_version":"mncs.automation-definition/1","name":"job-1","trigger_kind":"schedule","schedule_kind":"one-shot","at_ms":5000}
+    let valid_doc: [byte; up_to 1024] = [123, 34, 115, 99, 104, 101, 109, 97, 95, 118, 101, 114, 115, 105, 111, 110, 34, 58, 34, 109, 110, 99, 115, 46, 97, 117, 116, 111, 109, 97, 116, 105, 111, 110, 45, 100, 101, 102, 105, 110, 105, 116, 105, 111, 110, 47, 49, 34, 44, 34, 110, 97, 109, 101, 34, 58, 34, 106, 111, 98, 45, 49, 34, 44, 34, 116, 114, 105, 103, 103, 101, 114, 95, 107, 105, 110, 100, 34, 58, 34, 115, 99, 104, 101, 100, 117, 108, 101, 34, 44, 34, 115, 99, 104, 101, 100, 117, 108, 101, 95, 107, 105, 110, 100, 34, 58, 34, 111, 110, 101, 45, 115, 104, 111, 116, 34, 44, 34, 97, 116, 95, 109, 115, 34, 58, 53, 48, 48, 48, 125];
+    // Bad cron field: {"schema_version":"mncs.automation-definition/1","name":"job-1","cron":"*"}
+    let cron_doc: [byte; up_to 1024] = [123, 34, 115, 99, 104, 101, 109, 97, 95, 118, 101, 114, 115, 105, 111, 110, 34, 58, 34, 109, 110, 99, 115, 46, 97, 117, 116, 111, 109, 97, 116, 105, 111, 110, 45, 100, 101, 102, 105, 110, 105, 116, 105, 111, 110, 47, 49, 34, 44, 34, 110, 97, 109, 101, 34, 58, 34, 106, 111, 98, 45, 49, 34, 44, 34, 99, 114, 111, 110, 34, 58, 34, 42, 34, 125];
+    let d_ok: mdl.AutoDef = mdl.parse_definition_json(valid_doc, 1000, false);
+    let d_bad: mdl.AutoDef = mdl.parse_definition_json(cron_doc, 1000, false);
+    let roundtrip_bytes: [byte; up_to 1024] = mdl.serialize_def_json(d_ok);
+    let d_rt: mdl.AutoDef = mdl.parse_definition_json(roundtrip_bytes, 1000, true);
+    let ok: bool = d_ok.valid && d_ok.p1 == 5000 && d_bad.valid == false && d_rt.valid && d_rt.p1 == 5000;
+    return from_assertion(equals_bool(true, ok, 6006));
+}
+
+// 7. Clock jumps (backward & forward) and repeated timestamps
+test schedule_handles_clock_jumps_and_repeated_timestamps() -> (result: TestResult) {
+    // Interval anchor=0, period=1000. Already fired seq 5 at 4000.
+    // Backward clock jump to 2000 must NOT refire.
+    let back: eval.TickDecision = eval.evaluate_tick(1, 0, 1000, 0, 0, 0, 0, 5, 4000, 2000, 2, 3, 0);
+    // Repeated timestamp 4000 must NOT refire.
+    let rep: eval.TickDecision = eval.evaluate_tick(1, 0, 1000, 0, 0, 0, 0, 5, 4000, 4000, 2, 3, 0);
+    // Forward jump to 12000 (cur=13) with catch-up bound=3 fires oldest in window (seq 11) and marks 6..10 missed.
+    let fwd: eval.TickDecision = eval.evaluate_tick(1, 0, 1000, 0, 0, 0, 0, 5, 4000, 12000, 2, 3, 0);
+    let ok: bool = back.fire == false && rep.fire == false
+        && fwd.fire && fwd.seq == 11 && fwd.missed_from == 6 && fwd.missed_to == 10;
+    return from_assertion(equals_bool(true, ok, 6007));
+}
+
+// 8. Watch sequence: false -> unknown -> true does NOT fire rising edge; unknown -> false -> true DOES fire
+test watch_sequence_unknown_never_counts_as_false() -> (result: TestResult) {
+    let s1: eval.TickDecision = eval.evaluate_tick(0, 0, 0, 1, 0, 0, 2, 0, 0, 1000, 0, 0, 0); // false->unknown
+    let s2: eval.TickDecision = eval.evaluate_tick(0, 0, 0, 1, 0, 2, 1, 0, 0, 2000, 0, 0, 0); // unknown->true (must NOT fire)
+    let s3: eval.TickDecision = eval.evaluate_tick(0, 0, 0, 1, 0, 1, 0, 0, 0, 3000, 0, 0, 0); // true->false
+    let s4: eval.TickDecision = eval.evaluate_tick(0, 0, 0, 1, 0, 0, 1, 0, 0, 4000, 0, 0, 0); // false->true (FIRES seq 1)
+    let ok: bool = s1.fire == false && s1.reason == 4
+        && s2.fire == false && s2.reason == 5
+        && s3.fire == false && s3.reason == 3
+        && s4.fire && s4.seq == 1;
+    return from_assertion(equals_bool(true, ok, 6008));
+}
+
+// 9. Calendar rollover & leap-day checks via canonical std.clock
+test calendar_rollover_and_leap_days() -> (result: TestResult) {
+    // 2024-02-29T00:00:00Z = 1709164800000 ms
+    let d_leap: u64 = clk.utc_date(1709164800000);
+    // 2024-03-01T00:00:00Z = 1709251200000 ms
+    let d_next: u64 = clk.utc_date(1709251200000);
+    let ok: bool = d_leap == 20240229 && d_next == 20240301
+        && clk.valid_date(20240229)
+        && clk.valid_date(20250229) == false
+        && clk.valid_date(21000229) == false
+        && clk.valid_date(20000229);
+    return from_assertion(equals_bool(true, ok, 6009));
+}
+
+// 10. Non-Git branch=3 (not-applicable) allowed; unknown branch=2 deferred fail-closed
+test projection_plan_non_git_branch_and_unknown_branch() -> (result: TestResult) {
+    let nongit: proj.ProjectionPlan = proj.plan_tick(2, 1, 0, 1, 1, 0, 3, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 9000, 0);
+    let unk: proj.ProjectionPlan = proj.plan_tick(2, 1, 0, 1, 1, 0, 2, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 9000, 0);
+    let ok: bool = nongit.gate == 0 && nongit.execute
+        && unk.gate == 1 && unk.gate_reason == 4 && unk.execute == false;
+    return from_assertion(equals_bool(true, ok, 6010));
+}

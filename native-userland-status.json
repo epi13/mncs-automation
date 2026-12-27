@@ -1,0 +1,114 @@
+{
+  "schema_version": "mncs.native-userland-status/1",
+  "repository": "mncs-automation",
+  "status": "partial_convergence",
+  "native_canonical": false,
+  "gen10_native_applications": [
+    {
+      "descriptor": "apps/mncs-automation.json",
+      "source": "programs/mncs_automation_cli.mncs",
+      "module": "mncs.automation.app.cli.v1",
+      "capabilities": ["fs_root", "clock_cap", "process_capability"],
+      "operations": [
+        "validate", "define", "list", "show", "enable", "disable",
+        "update", "revalidate", "delete", "next", "occurrences",
+        "why", "recover", "tick", "run"
+      ]
+    },
+    {
+      "descriptor": "apps/mncs-automation-reconcile.json",
+      "source": "programs/mncs_automation_reconcile.mncs",
+      "module": "mncs.automation.app.reconcile.v1",
+      "capabilities": [],
+      "operations": ["plan", "adopt", "revisit"]
+    },
+    {
+      "descriptor": "apps/mncs-automation-coherence.json",
+      "source": "programs/mncs_automation_coherence.mncs",
+      "module": "mncs.automation.app.coherence.v1",
+      "capabilities": [],
+      "operations": ["pass-tick", "classify-file", "classify-projection", "scoped-event"]
+    },
+    {
+      "descriptor": "apps/mncs-automation-resource.json",
+      "source": "programs/mncs_automation_resource.mncs",
+      "module": "mncs.automation.app.resource.v1",
+      "capabilities": ["clock_cap"],
+      "operations": ["resource-evaluate"]
+    }
+  ],
+  "native_modules": [
+    "native/mncs/automation/time.mncs",
+    "native/mncs/automation/schedule.mncs",
+    "native/mncs/automation/trigger.mncs",
+    "native/mncs/automation/evaluation.mncs",
+    "native/mncs/automation/reconcile.mncs",
+    "native/mncs/automation/projection.mncs",
+    "native/mncs/automation/revisit.mncs",
+    "native/mncs/automation/coherence.mncs",
+    "native/mncs/automation/provider.mncs",
+    "native/mncs/automation/json_codec.mncs",
+    "native/mncs/automation/model.mncs"
+  ],
+  "native_test_suites": [
+    "native/mncs/automation/time.mncs",
+    "native/mncs/automation/schedule.mncs",
+    "native/mncs/automation/trigger.mncs",
+    "native/mncs/automation/evaluation.mncs",
+    "native/mncs/automation/reconcile.mncs",
+    "native/mncs/automation/projection.mncs",
+    "tests/native/automation_convergence_tests.mncs"
+  ],
+  "retained_host_surfaces": [
+    {
+      "path": "tools/automation/store.py",
+      "reason": "Cross-process fcntl.flock mutual exclusion and nested directory layout",
+      "pressure_ids": ["AUTO-LP1", "AUTO-LP3"]
+    },
+    {
+      "path": "tools/automation/tzbridge.py",
+      "reason": "IANA tzdata DST gap/fold resolution for daily-local schedules",
+      "pressure_ids": ["AUTO-LP2"]
+    },
+    {
+      "path": "tools/automation/engine.py",
+      "reason": "Timed daemon sleep loop and flock-serialized host orchestration",
+      "pressure_ids": ["AUTO-LP1", "AUTO-LP4"]
+    },
+    {
+      "path": "tools/automation/targets.py",
+      "reason": "Dynamic multi-executable target dispatch (mncs-test, mncs-call, doctor, environment-reconcile)",
+      "pressure_ids": ["AUTO-LP5"]
+    },
+    {
+      "path": "tools/automation/provider_inputs.py",
+      "reason": "Environment bwrap O_NOFOLLOW/fstat TOCTOU verification and >1024B JSON inputs",
+      "pressure_ids": ["AUTO-LP3", "AUTO-LP5"]
+    },
+    {
+      "path": "tools/automation/conditions.py",
+      "reason": "Host condition adapters (4 MiB monitor snapshot read, path-changed, test-verdict)",
+      "pressure_ids": ["AUTO-LP3", "AUTO-LP5"]
+    },
+    {
+      "path": "tools/automation/cli.py",
+      "reason": "Host CLI entrypoint retained while AUTO-LP1..AUTO-LP5 remain open",
+      "pressure_ids": ["AUTO-LP1", "AUTO-LP2", "AUTO-LP3", "AUTO-LP4", "AUTO-LP5"]
+    },
+    {
+      "path": "tools/mncs_automation.py",
+      "reason": "Declared invocation entrypoint in .mncs/project.json for automation-resource-headroom-evaluation/1",
+      "pressure_ids": ["AUTO-LP3", "AUTO-LP5"]
+    },
+    {
+      "path": "tools/reconcile.py",
+      "reason": "Declared invocation entrypoint in .mncs/project.json (native parity achieved in apps/mncs-automation-reconcile.json; retained for downstream callers)",
+      "pressure_ids": ["AUTO-LP3"]
+    },
+    {
+      "path": "tools/coherence_provider.py",
+      "reason": "mncs-forge ProviderArtifact Python plugin interface (libmncs_embed.so)",
+      "pressure_ids": ["AUTO-LP6"]
+    }
+  ]
+}

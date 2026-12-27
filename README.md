@@ -42,14 +42,22 @@ boundaries: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md). Known gaps:
 ## Layout
 
 - `native/mncs/automation/` — `time`, `schedule`, `trigger`,
-  `evaluation`, and resource-headroom semantics with native test blocks
-  (38 tests: 7 time, 8 schedule, 6 trigger, 17 evaluation).
-- `tools/automation/` — thin host bridge: model/store/native-call/tz/
-  conditions/targets/engine/CLI. Filesystem, clocks, tzdata, subprocess
-  transport, and exact Monitor/Forge record correlation stay here; decisions
-  stay native.
-- `tests/test_automation.py` — deterministic suite (virtual clock,
-  recovery, DST, properties, native cross-checks).
+  `evaluation`, `reconcile`, `projection`, `revisit`, `coherence`,
+  `provider`, `json_codec`, and `model` semantics (73 embedded native tests
+  plus 10 convergence tests in `tests/native/automation_convergence_tests.mncs`).
+- `apps/` and `programs/` — Gen-10 native MNCS applications
+  (`mncs-automation.json`, `mncs-automation-reconcile.json`,
+  `mncs-automation-coherence.json`, `mncs-automation-resource.json`) with
+  real `fs_durable` persistence, `clock_read()`, SHA-256 `auto-<8hex>`
+  identity, and `std.process` target dispatch.
+- `tools/automation/`, `tools/mncs_automation.py`, `tools/reconcile.py`,
+  `tools/coherence_provider.py` — controlled-retention host transport
+  (cross-process `flock`, IANA `tzdata`, >1024-byte I/O, timed daemon sleep,
+  and `mncs-forge` `ProviderArtifact` bridge; tracked in
+  `native-userland-status.json` and `docs/LANGUAGE_PRESSURES.md`).
+- `tests/test_automation.py`, `tests/test_reconcile.py`,
+  `tests/test_coherence.py`, `tests/native/automation_convergence_tests.mncs`
+  — native and deterministic host verification suites.
 - `tests/fixtures/` — tiny typed-call and condition programs.
 - `docs/rfcs/0001-foundation.md` — original intent (historical; the
   architecture docs are authoritative).

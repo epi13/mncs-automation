@@ -1,0 +1,154 @@
+mncs 0.19;
+
+// Gen-10 native coherence routing application (`mncs-automation-coherence`).
+//
+// Exposes `coherence-routing/1` (`mncs.automation.coherence.v1`) as a real
+// native application:
+//   pass-tick           JSON {current,chain_known,interests,changes,scope_matches,wait,event,due}
+//   classify-file       JSON {declaration,prose}
+//   classify-projection JSON {declaration,prose,is_output,output_current}
+//   scoped-event        JSON {category_matches,complete,subject_matches,obligation_matches}
+module mncs.automation.app.coherence.v1;
+
+use mncs.std.application.v1 as app;
+use mncs.std.byte_writer.v1 as bw;
+use mncs.automation.json_codec.v1 as jc;
+use mncs.automation.coherence.v1 as coh;
+
+fn disposition_name(code: u64) -> (result: [byte; up_to 32]) {
+    if code == 0 { return [99, 117, 114, 114, 101, 110, 116]; }
+    if code == 1 { return [97, 102, 102, 101, 99, 116, 101, 100]; }
+    if code == 2 { return [98, 111, 117, 110, 100, 101, 100, 45, 114, 101, 99, 111, 110, 99, 105, 108, 105, 97, 116, 105, 111, 110]; }
+    if code == 3 { return [98, 111, 111, 116, 115, 116, 114, 97, 112]; }
+    return [117, 110, 107, 110, 111, 119, 110];
+}
+
+fn handle_pass_tick(req: [byte; up_to 1024]) -> (result: app.ApplicationExit) {
+    if jc.json_is_object(req) == false {
+        return app.failure([99, 111, 104, 101, 114, 101, 110, 99, 101, 32, 112, 97, 115, 115, 45, 116, 105, 99, 107, 58, 32, 114, 101, 113, 117, 101, 115, 116, 32, 109, 117, 115, 116, 32, 98, 101, 32, 97, 32, 74, 83, 79, 78, 32, 111, 98, 106, 101, 99, 116, 10], 2);
+    }
+    let f_cur: jc.JsonInt = jc.json_extract_i64(req, [99, 117, 114, 114, 101, 110, 116]);
+    let f_ck: jc.JsonInt = jc.json_extract_i64(req, [99, 104, 97, 105, 110, 95, 107, 110, 111, 119, 110]);
+    let f_int: jc.JsonInt = jc.json_extract_i64(req, [105, 110, 116, 101, 114, 101, 115, 116, 115]);
+    let f_chg: jc.JsonInt = jc.json_extract_i64(req, [99, 104, 97, 110, 103, 101, 115]);
+    let f_sc: jc.JsonInt = jc.json_extract_i64(req, [115, 99, 111, 112, 101, 95, 109, 97, 116, 99, 104, 101, 115]);
+    let f_wt: jc.JsonInt = jc.json_extract_i64(req, [119, 97, 105, 116]);
+    let f_ev: jc.JsonInt = jc.json_extract_i64(req, [101, 118, 101, 110, 116]);
+    let f_due: jc.JsonInt = jc.json_extract_i64(req, [100, 117, 101]);
+    if (f_cur.valid && f_ck.valid && f_int.valid && f_chg.valid
+        && f_sc.valid && f_wt.valid && f_ev.valid && f_due.valid) == false
+    {
+        return app.failure([99, 111, 104, 101, 114, 101, 110, 99, 101, 32, 112, 97, 115, 115, 45, 116, 105, 99, 107, 58, 32, 109, 105, 115, 115, 105, 110, 103, 32, 111, 114, 32, 105, 110, 118, 97, 108, 105, 100, 32, 105, 110, 116, 101, 103, 101, 114, 32, 102, 105, 101, 108, 100, 10], 2);
+    }
+    if f_cur.value < 0 || f_ck.value < 0 || f_int.value < 0 || f_chg.value < 0
+        || f_sc.value < 0 || f_wt.value < 0 || f_ev.value < 0 || f_due.value < 0
+    {
+        return app.failure([99, 111, 104, 101, 114, 101, 110, 99, 101, 32, 112, 97, 115, 115, 45, 116, 105, 99, 107, 58, 32, 110, 101, 103, 97, 116, 105, 118, 101, 32, 102, 105, 101, 108, 100, 10], 2);
+    }
+    let disp: u64 = coh.pass_tick(
+        f_cur.value as u64,
+        f_ck.value as u64,
+        f_int.value as u64,
+        f_chg.value as u64,
+        f_sc.value as u64,
+        f_wt.value as u64,
+        f_ev.value as u64,
+        f_due.value as u64
+    );
+    let w0: bw.ByteWriter = bw.open();
+    let w1: bw.ByteWriter = bw.append(w0, [123, 34, 115, 99, 104, 101, 109, 97, 95, 118, 101, 114, 115, 105, 111, 110, 34, 58, 34, 109, 110, 99, 115, 46, 99, 111, 104, 101, 114, 101, 110, 99, 101, 45, 114, 111, 117, 116, 105, 110, 103, 47, 49, 34, 44, 34, 100, 105, 115, 112, 111, 115, 105, 116, 105, 111, 110, 34, 58]);
+    let w2: bw.ByteWriter = bw.put_u64(w1, disp);
+    let w3: bw.ByteWriter = bw.append(w2, [44, 34, 100, 105, 115, 112, 111, 115, 105, 116, 105, 111, 110, 95, 110, 97, 109, 101, 34, 58, 34]);
+    let w4: bw.ByteWriter = bw.append(w3, disposition_name(disp));
+    let w5: bw.ByteWriter = bw.append(w4, [34, 125, 10]);
+    return app.success(bw.finish(w5));
+}
+
+fn handle_classify_file(req: [byte; up_to 1024]) -> (result: app.ApplicationExit) {
+    if jc.json_is_object(req) == false {
+        return app.failure([99, 111, 104, 101, 114, 101, 110, 99, 101, 32, 99, 108, 97, 115, 115, 105, 102, 121, 45, 102, 105, 108, 101, 58, 32, 114, 101, 113, 117, 101, 115, 116, 32, 109, 117, 115, 116, 32, 98, 101, 32, 97, 32, 74, 83, 79, 78, 32, 111, 98, 106, 101, 99, 116, 10], 2);
+    }
+    let f_decl: jc.JsonInt = jc.json_extract_i64(req, [100, 101, 99, 108, 97, 114, 97, 116, 105, 111, 110]);
+    let f_prose: jc.JsonInt = jc.json_extract_i64(req, [112, 114, 111, 115, 101]);
+    if f_decl.valid == false || f_prose.valid == false || f_decl.value < 0 || f_prose.value < 0 {
+        return app.failure([99, 111, 104, 101, 114, 101, 110, 99, 101, 32, 99, 108, 97, 115, 115, 105, 102, 121, 45, 102, 105, 108, 101, 58, 32, 109, 105, 115, 115, 105, 110, 103, 32, 111, 114, 32, 105, 110, 118, 97, 108, 105, 100, 32, 102, 105, 101, 108, 100, 10], 2);
+    }
+    let code: u64 = coh.classify_file(f_decl.value as u64, f_prose.value as u64);
+    let w0: bw.ByteWriter = bw.open();
+    let w1: bw.ByteWriter = bw.append(w0, [123, 34, 115, 99, 104, 101, 109, 97, 95, 118, 101, 114, 115, 105, 111, 110, 34, 58, 34, 109, 110, 99, 115, 46, 99, 111, 104, 101, 114, 101, 110, 99, 101, 45, 102, 105, 108, 101, 47, 49, 34, 44, 34, 99, 111, 100, 101, 34, 58]);
+    let w2: bw.ByteWriter = bw.put_u64(w1, code);
+    let w3: bw.ByteWriter = bw.append(w2, [125, 10]);
+    return app.success(bw.finish(w3));
+}
+
+fn handle_classify_projection(req: [byte; up_to 1024]) -> (result: app.ApplicationExit) {
+    if jc.json_is_object(req) == false {
+        return app.failure([99, 111, 104, 101, 114, 101, 110, 99, 101, 32, 99, 108, 97, 115, 115, 105, 102, 121, 45, 112, 114, 111, 106, 101, 99, 116, 105, 111, 110, 58, 32, 114, 101, 113, 117, 101, 115, 116, 32, 109, 117, 115, 116, 32, 98, 101, 32, 97, 32, 74, 83, 79, 78, 32, 111, 98, 106, 101, 99, 116, 10], 2);
+    }
+    let f_decl: jc.JsonInt = jc.json_extract_i64(req, [100, 101, 99, 108, 97, 114, 97, 116, 105, 111, 110]);
+    let f_prose: jc.JsonInt = jc.json_extract_i64(req, [112, 114, 111, 115, 101]);
+    let f_out: jc.JsonInt = jc.json_extract_i64(req, [105, 115, 95, 111, 117, 116, 112, 117, 116]);
+    let f_cur: jc.JsonInt = jc.json_extract_i64(req, [111, 117, 116, 112, 117, 116, 95, 99, 117, 114, 114, 101, 110, 116]);
+    if (f_decl.valid && f_prose.valid && f_out.valid && f_cur.valid) == false {
+        return app.failure([99, 111, 104, 101, 114, 101, 110, 99, 101, 32, 99, 108, 97, 115, 115, 105, 102, 121, 45, 112, 114, 111, 106, 101, 99, 116, 105, 111, 110, 58, 32, 109, 105, 115, 115, 105, 110, 103, 32, 111, 114, 32, 105, 110, 118, 97, 108, 105, 100, 32, 102, 105, 101, 108, 100, 10], 2);
+    }
+    if f_decl.value < 0 || f_prose.value < 0 || f_out.value < 0 || f_cur.value < 0 {
+        return app.failure([99, 111, 104, 101, 114, 101, 110, 99, 101, 32, 99, 108, 97, 115, 115, 105, 102, 121, 45, 112, 114, 111, 106, 101, 99, 116, 105, 111, 110, 58, 32, 110, 101, 103, 97, 116, 105, 118, 101, 32, 102, 105, 101, 108, 100, 10], 2);
+    }
+    let row: [u64; 4] = [f_decl.value as u64, f_prose.value as u64, f_out.value as u64, f_cur.value as u64];
+    let rows: [[u64; 4]; up_to 16] = [row];
+    let codes: [u64; up_to 16] = coh.classify_projection_files(rows);
+    let code: u64 = codes[0];
+    let w0: bw.ByteWriter = bw.open();
+    let w1: bw.ByteWriter = bw.append(w0, [123, 34, 115, 99, 104, 101, 109, 97, 95, 118, 101, 114, 115, 105, 111, 110, 34, 58, 34, 109, 110, 99, 115, 46, 99, 111, 104, 101, 114, 101, 110, 99, 101, 45, 112, 114, 111, 106, 101, 99, 116, 105, 111, 110, 45, 102, 105, 108, 101, 47, 49, 34, 44, 34, 99, 111, 100, 101, 34, 58]);
+    let w2: bw.ByteWriter = bw.put_u64(w1, code);
+    let w3: bw.ByteWriter = bw.append(w2, [125, 10]);
+    return app.success(bw.finish(w3));
+}
+
+fn handle_scoped_event(req: [byte; up_to 1024]) -> (result: app.ApplicationExit) {
+    if jc.json_is_object(req) == false {
+        return app.failure([99, 111, 104, 101, 114, 101, 110, 99, 101, 32, 115, 99, 111, 112, 101, 100, 45, 101, 118, 101, 110, 116, 58, 32, 114, 101, 113, 117, 101, 115, 116, 32, 109, 117, 115, 116, 32, 98, 101, 32, 97, 32, 74, 83, 79, 78, 32, 111, 98, 106, 101, 99, 116, 10], 2);
+    }
+    let f_cat: jc.JsonInt = jc.json_extract_i64(req, [99, 97, 116, 101, 103, 111, 114, 121, 95, 109, 97, 116, 99, 104, 101, 115]);
+    let f_comp: jc.JsonInt = jc.json_extract_i64(req, [99, 111, 109, 112, 108, 101, 116, 101]);
+    let f_subj: jc.JsonInt = jc.json_extract_i64(req, [115, 117, 98, 106, 101, 99, 116, 95, 109, 97, 116, 99, 104, 101, 115]);
+    let f_obl: jc.JsonInt = jc.json_extract_i64(req, [111, 98, 108, 105, 103, 97, 116, 105, 111, 110, 95, 109, 97, 116, 99, 104, 101, 115]);
+    if (f_cat.valid && f_comp.valid && f_subj.valid && f_obl.valid) == false {
+        return app.failure([99, 111, 104, 101, 114, 101, 110, 99, 101, 32, 115, 99, 111, 112, 101, 100, 45, 101, 118, 101, 110, 116, 58, 32, 109, 105, 115, 115, 105, 110, 103, 32, 111, 114, 32, 105, 110, 118, 97, 108, 105, 100, 32, 102, 105, 101, 108, 100, 10], 2);
+    }
+    if f_cat.value < 0 || f_comp.value < 0 || f_subj.value < 0 || f_obl.value < 0 {
+        return app.failure([99, 111, 104, 101, 114, 101, 110, 99, 101, 32, 115, 99, 111, 112, 101, 100, 45, 101, 118, 101, 110, 116, 58, 32, 110, 101, 103, 97, 116, 105, 118, 101, 32, 102, 105, 101, 108, 100, 10], 2);
+    }
+    let aff: u64 = coh.scoped_event(
+        f_cat.value as u64,
+        f_comp.value as u64,
+        f_subj.value as u64,
+        f_obl.value as u64
+    );
+    let w0: bw.ByteWriter = bw.open();
+    let w1: bw.ByteWriter = bw.append(w0, [123, 34, 115, 99, 104, 101, 109, 97, 95, 118, 101, 114, 115, 105, 111, 110, 34, 58, 34, 109, 110, 99, 115, 46, 99, 111, 104, 101, 114, 101, 110, 99, 101, 45, 115, 99, 111, 112, 101, 100, 45, 101, 118, 101, 110, 116, 47, 49, 34, 44, 34, 97, 102, 102, 101, 99, 116, 101, 100, 34, 58]);
+    let w2: bw.ByteWriter = bw.put_u64(w1, aff);
+    let w3: bw.ByteWriter = bw.append(w2, [125, 10]);
+    return app.success(bw.finish(w3));
+}
+
+fn main(ctx: app.ApplicationContext) -> (result: app.ApplicationExit) {
+    if ctx.argv.len < 1 {
+        return app.failure([117, 115, 97, 103, 101, 58, 32, 109, 110, 99, 115, 45, 97, 117, 116, 111, 109, 97, 116, 105, 111, 110, 45, 99, 111, 104, 101, 114, 101, 110, 99, 101, 32, 60, 112, 97, 115, 115, 45, 116, 105, 99, 107, 124, 99, 108, 97, 115, 115, 105, 102, 121, 45, 102, 105, 108, 101, 124, 99, 108, 97, 115, 115, 105, 102, 121, 45, 112, 114, 111, 106, 101, 99, 116, 105, 111, 110, 124, 115, 99, 111, 112, 101, 100, 45, 101, 118, 101, 110, 116, 62, 10], 2);
+    }
+    let verb: [byte; up_to 1024] = ctx.argv[0];
+    if jc.bytes_eq_1024(verb, [112, 97, 115, 115, 45, 116, 105, 99, 107]) {
+        return handle_pass_tick(ctx.stdin);
+    }
+    if jc.bytes_eq_1024(verb, [99, 108, 97, 115, 115, 105, 102, 121, 45, 102, 105, 108, 101]) {
+        return handle_classify_file(ctx.stdin);
+    }
+    if jc.bytes_eq_1024(verb, [99, 108, 97, 115, 115, 105, 102, 121, 45, 112, 114, 111, 106, 101, 99, 116, 105, 111, 110]) {
+        return handle_classify_projection(ctx.stdin);
+    }
+    if jc.bytes_eq_1024(verb, [115, 99, 111, 112, 101, 100, 45, 101, 118, 101, 110, 116]) {
+        return handle_scoped_event(ctx.stdin);
+    }
+    return app.failure([99, 111, 104, 101, 114, 101, 110, 99, 101, 32, 102, 97, 105, 108, 101, 100, 58, 32, 117, 110, 107, 110, 111, 119, 110, 32, 118, 101, 114, 98, 10], 2);
+}

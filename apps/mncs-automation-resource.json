@@ -1,0 +1,13 @@
+{
+  "schema_version": "mncs.native-application/1",
+  "application_identity": "mncs-automation.resource-evaluate",
+  "source": "../programs/mncs_automation_resource.mncs",
+  "module": "mncs.automation.app.resource.v1",
+  "entry_function": "main",
+  "profile": "0.19",
+  "libraries": [],
+  "environment_keys": [],
+  "required_capabilities": [
+    "clock_cap"
+  ]
+}

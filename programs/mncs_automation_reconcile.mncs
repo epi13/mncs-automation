@@ -1,0 +1,285 @@
+mncs 0.19;
+
+// Gen-10 native reconciliation provider application (`mncs-automation-reconcile`).
+//
+// Verbs:
+//   plan     native `mncs.automation.projection.v1::plan_tick` -> `mncs.reconcile-plan/1`
+//   adopt    native `mncs.automation.reconcile.v1::adopt_observed` -> `mncs.adopt-decision/1`
+//   revisit  native `mncs.automation.projection.v1::revisit_tick` -> `mncs.revisit-decision/1`
+//
+// Reads a real JSON request from stdin (up to 1024 bytes), validates all
+// required integer fields, calls authoritative native policy, and emits the
+// canonical JSON envelope. Exits 2 on malformed or incomplete requests.
+module mncs.automation.app.reconcile.v1;
+
+use mncs.std.application.v1 as app;
+use mncs.std.byte_writer.v1 as bw;
+use mncs.automation.json_codec.v1 as jc;
+use mncs.automation.reconcile.v1 as recon;
+use mncs.automation.projection.v1 as proj;
+
+fn gate_name_bytes(code: u64) -> (result: [byte; up_to 32]) {
+    if code == 0 { return [112, 114, 111, 99, 101, 101, 100]; }
+    if code == 1 { return [100, 101, 102, 101, 114]; }
+    if code == 2 { return [101, 115, 99, 97, 108, 97, 116, 101]; }
+    return [117, 110, 107, 110, 111, 119, 110];
+}
+
+fn gate_reason_name_bytes(code: u64) -> (result: [byte; up_to 32]) {
+    if code == 0 { return [111, 107]; }
+    if code == 1 { return [100, 101, 102, 101, 114, 114, 101, 100, 45, 102, 111, 114, 101, 105, 103, 110, 45, 99, 108, 97, 105, 109]; }
+    if code == 2 { return [100, 101, 102, 101, 114, 114, 101, 100, 45, 102, 111, 114, 101, 105, 103, 110, 45, 109, 117, 116, 97, 116, 105, 111, 110]; }
+    if code == 3 { return [100, 101, 102, 101, 114, 114, 101, 100, 45, 102, 111, 114, 101, 105, 103, 110, 45, 98, 114, 97, 110, 99, 104]; }
+    if code == 4 { return [100, 101, 102, 101, 114, 114, 101, 100, 45, 97, 109, 98, 105, 103, 117, 111, 117, 115]; }
+    if code == 5 { return [100, 101, 102, 101, 114, 114, 101, 100, 45, 114, 101, 103, 105, 111, 110, 45, 101, 120, 112, 108, 105, 99, 105, 116, 45, 111, 110, 108, 121]; }
+    if code == 6 { return [101, 115, 99, 97, 108, 97, 116, 101, 45, 97, 109, 98, 105, 103, 117, 111, 117, 115, 45, 109, 97, 114, 107, 101, 114, 115]; }
+    if code == 7 { return [101, 115, 99, 97, 108, 97, 116, 101, 45, 117, 110, 107, 110, 111, 119, 110, 45, 116, 97, 114, 103, 101, 116]; }
+    if code == 8 { return [101, 115, 99, 97, 108, 97, 116, 101, 45, 104, 117, 109, 97, 110, 45, 111, 110, 108, 121]; }
+    if code == 9 { return [101, 115, 99, 97, 108, 97, 116, 101, 45, 117, 110, 107, 110, 111, 119, 110, 45, 114, 101, 112, 111]; }
+    if code == 10 { return [100, 101, 102, 101, 114, 114, 101, 100, 45, 111, 117, 116, 112, 117, 116, 45, 100, 105, 118, 101, 114, 103, 101, 100]; }
+    if code == 11 { return [101, 115, 99, 97, 108, 97, 116, 101, 45, 100, 101, 102, 101, 114, 114, 97, 108, 45, 101, 120, 104, 97, 117, 115, 116, 101, 100]; }
+    return [117, 110, 107, 110, 111, 119, 110];
+}
+
+fn action_name_bytes(code: u64) -> (result: [byte; up_to 32]) {
+    if code == 0 { return [117, 112, 45, 116, 111, 45, 100, 97, 116, 101]; }
+    if code == 1 { return [114, 101, 103, 101, 110, 101, 114, 97, 116, 101]; }
+    if code == 2 { return [97, 119, 97, 105, 116, 45, 118, 101, 114, 105, 102, 105, 99, 97, 116, 105, 111, 110]; }
+    if code == 3 { return [98, 108, 111, 99, 107, 101, 100]; }
+    if code == 4 { return [102, 97, 105, 108, 101, 100, 45, 118, 101, 114, 105, 102, 105, 99, 97, 116, 105, 111, 110]; }
+    return [117, 110, 107, 110, 111, 119, 110];
+}
+
+fn reason_name_bytes(code: u64) -> (result: [byte; up_to 32]) {
+    if code == 0 { return [99, 117, 114, 114, 101, 110, 116]; }
+    if code == 1 { return [99, 97, 110, 111, 110, 105, 99, 97, 108, 45, 97, 100, 118, 97, 110, 99, 101, 100]; }
+    if code == 2 { return [118, 101, 114, 105, 102, 105, 99, 97, 116, 105, 111, 110, 45, 117, 110, 107, 110, 111, 119, 110]; }
+    if code == 3 { return [118, 101, 114, 105, 102, 105, 99, 97, 116, 105, 111, 110, 45, 102, 97, 105, 108, 101, 100]; }
+    if code == 4 { return [111, 98, 115, 101, 114, 118, 101, 100, 45, 97, 104, 101, 97, 100]; }
+    return [117, 110, 107, 110, 111, 119, 110];
+}
+
+fn adopt_reason_name_bytes(code: u64) -> (result: [byte; up_to 32]) {
+    if code == 0 { return [97, 100, 111, 112, 116, 101, 100]; }
+    if code == 1 { return [115, 116, 97, 108, 101, 45, 114, 101, 103, 101, 110, 101, 114, 97, 116, 105, 111, 110]; }
+    if code == 2 { return [114, 101, 103, 114, 101, 115, 115, 105, 111, 110, 45, 114, 101, 102, 117, 115, 101, 100]; }
+    return [117, 110, 107, 110, 111, 119, 110];
+}
+
+fn wait_name_bytes(code: u64) -> (result: [byte; up_to 32]) {
+    if code == 0 { return [110, 111, 110, 101]; }
+    if code == 1 { return [99, 108, 97, 105, 109]; }
+    if code == 2 { return [118, 101, 114, 105, 102, 105, 99, 97, 116, 105, 111, 110]; }
+    if code == 3 { return [112, 114, 111, 118, 105, 100, 101, 114]; }
+    if code == 4 { return [114, 101, 112, 111, 45, 115, 116, 97, 116, 101]; }
+    return [117, 110, 107, 110, 111, 119, 110];
+}
+
+fn event_name_bytes(code: u64) -> (result: [byte; up_to 32]) {
+    if code == 0 { return [116, 105, 99, 107]; }
+    if code == 1 { return [99, 108, 97, 105, 109, 45, 99, 104, 97, 110, 103, 101, 100]; }
+    if code == 2 { return [118, 101, 114, 100, 105, 99, 116, 45, 114, 101, 115, 111, 108, 118, 101, 100]; }
+    if code == 3 { return [112, 114, 111, 118, 105, 100, 101, 114, 45, 99, 104, 97, 110, 103, 101, 100]; }
+    if code == 4 { return [114, 101, 112, 111, 45, 99, 104, 97, 110, 103, 101, 100]; }
+    if code == 5 { return [100, 101, 99, 108, 97, 114, 97, 116, 105, 111, 110, 45, 99, 104, 97, 110, 103, 101, 100]; }
+    return [117, 110, 107, 110, 111, 119, 110];
+}
+
+fn put_bool(w: bw.ByteWriter, v: bool) -> (result: bw.ByteWriter) {
+    if v {
+        return bw.append(w, [116, 114, 117, 101]);
+    }
+    return bw.append(w, [102, 97, 108, 115, 101]);
+}
+
+fn put_opt_projection(w: bw.ByteWriter, req: [byte; up_to 1024]) -> (result: bw.ByteWriter) {
+    let p: jc.JsonStr = jc.json_extract_str(req, [112, 114, 111, 106, 101, 99, 116, 105, 111, 110]);
+    let w1: bw.ByteWriter = bw.append(w, [44, 34, 112, 114, 111, 106, 101, 99, 116, 105, 111, 110, 34, 58]);
+    if p.found && p.valid {
+        let w2: bw.ByteWriter = bw.put(w1, 34);
+        let w3: bw.ByteWriter = bw.append(w2, p.data[0..p.len]);
+        return bw.put(w3, 34);
+    }
+    return bw.append(w1, [110, 117, 108, 108]);
+}
+
+fn handle_plan(req: [byte; up_to 1024]) -> (result: app.ApplicationExit) {
+    if jc.json_is_object(req) == false {
+        return app.failure([114, 101, 99, 111, 110, 99, 105, 108, 101, 32, 112, 108, 97, 110, 32, 102, 97, 105, 108, 101, 100, 58, 32, 114, 101, 113, 117, 101, 115, 116, 32, 109, 117, 115, 116, 32, 98, 101, 32, 97, 32, 74, 83, 79, 78, 32, 111, 98, 106, 101, 99, 116, 10], 2);
+    }
+    let f_canonical: jc.JsonInt = jc.json_extract_i64(req, [99, 97, 110, 111, 110, 105, 99, 97, 108, 95, 103, 101, 110]);
+    let f_observed: jc.JsonInt = jc.json_extract_i64(req, [111, 98, 115, 101, 114, 118, 101, 100, 95, 103, 101, 110]);
+    let f_changed: jc.JsonInt = jc.json_extract_i64(req, [105, 110, 112, 117, 116, 115, 95, 99, 104, 97, 110, 103, 101, 100]);
+    let f_verdict: jc.JsonInt = jc.json_extract_i64(req, [118, 101, 114, 100, 105, 99, 116]);
+    let f_req_ver: jc.JsonInt = jc.json_extract_i64(req, [114, 101, 113, 117, 105, 114, 101, 95, 118, 101, 114, 105, 102, 105, 101, 100]);
+    let f_repo: jc.JsonInt = jc.json_extract_i64(req, [114, 101, 112, 111]);
+    let f_branch: jc.JsonInt = jc.json_extract_i64(req, [98, 114, 97, 110, 99, 104]);
+    let f_claim: jc.JsonInt = jc.json_extract_i64(req, [99, 108, 97, 105, 109]);
+    let f_target: jc.JsonInt = jc.json_extract_i64(req, [116, 97, 114, 103, 101, 116]);
+    let f_region: jc.JsonInt = jc.json_extract_i64(req, [114, 101, 103, 105, 111, 110]);
+    let f_output: jc.JsonInt = jc.json_extract_i64(req, [111, 117, 116, 112, 117, 116]);
+    let f_splice: jc.JsonInt = jc.json_extract_i64(req, [115, 112, 108, 105, 99, 101, 95, 111, 107]);
+    let f_dcount: jc.JsonInt = jc.json_extract_i64(req, [100, 101, 102, 101, 114, 95, 99, 111, 117, 110, 116]);
+    let f_dbound: jc.JsonInt = jc.json_extract_i64(req, [100, 101, 102, 101, 114, 95, 98, 111, 117, 110, 100]);
+    let f_unpub: jc.JsonInt = jc.json_extract_i64(req, [117, 110, 112, 117, 98, 108, 105, 115, 104, 101, 100]);
+    let f_thresh: jc.JsonInt = jc.json_extract_i64(req, [116, 104, 114, 101, 115, 104, 111, 108, 100]);
+    let f_oldest: jc.JsonInt = jc.json_extract_i64(req, [111, 108, 100, 101, 115, 116, 95, 117, 110, 112, 117, 98, 108, 105, 115, 104, 101, 100, 95, 109, 115]);
+    let f_now: jc.JsonInt = jc.json_extract_i64(req, [110, 111, 119, 95, 109, 115]);
+    let f_maxlat: jc.JsonInt = jc.json_extract_i64(req, [109, 97, 120, 95, 108, 97, 116, 101, 110, 99, 121, 95, 109, 115]);
+
+    let all_ok: bool = f_canonical.valid && f_observed.valid && f_changed.valid
+        && f_verdict.valid && f_req_ver.valid && f_repo.valid && f_branch.valid
+        && f_claim.valid && f_target.valid && f_region.valid && f_output.valid
+        && f_splice.valid && f_dcount.valid && f_dbound.valid && f_unpub.valid
+        && f_thresh.valid && f_oldest.valid && f_now.valid && f_maxlat.valid;
+    if all_ok == false {
+        return app.failure([114, 101, 99, 111, 110, 99, 105, 108, 101, 32, 112, 108, 97, 110, 32, 102, 97, 105, 108, 101, 100, 58, 32, 109, 105, 115, 115, 105, 110, 103, 32, 111, 114, 32, 105, 110, 118, 97, 108, 105, 100, 32, 105, 110, 116, 101, 103, 101, 114, 32, 102, 105, 101, 108, 100, 10], 2);
+    }
+    if f_canonical.value < 0 || f_observed.value < 0 || f_changed.value < 0
+        || f_verdict.value < 0 || f_req_ver.value < 0 || f_repo.value < 0
+        || f_branch.value < 0 || f_claim.value < 0 || f_target.value < 0
+        || f_region.value < 0 || f_output.value < 0 || f_splice.value < 0
+        || f_dcount.value < 0 || f_dbound.value < 0 || f_unpub.value < 0
+        || f_thresh.value < 0
+    {
+        return app.failure([114, 101, 99, 111, 110, 99, 105, 108, 101, 32, 112, 108, 97, 110, 32, 102, 97, 105, 108, 101, 100, 58, 32, 110, 101, 103, 97, 116, 105, 118, 101, 32, 117, 110, 115, 105, 103, 110, 101, 100, 32, 102, 105, 101, 108, 100, 10], 2);
+    }
+
+    let plan: proj.ProjectionPlan = proj.plan_tick(
+        f_canonical.value as u64,
+        f_observed.value as u64,
+        f_changed.value as u64,
+        f_verdict.value as u64,
+        f_req_ver.value as u64,
+        f_repo.value as u64,
+        f_branch.value as u64,
+        f_claim.value as u64,
+        f_target.value as u64,
+        f_region.value as u64,
+        f_output.value as u64,
+        f_splice.value as u64,
+        f_dcount.value as u64,
+        f_dbound.value as u64,
+        f_unpub.value as u64,
+        f_thresh.value as u64,
+        f_oldest.value,
+        f_now.value,
+        f_maxlat.value
+    );
+
+    let w0: bw.ByteWriter = bw.open();
+    let w1: bw.ByteWriter = bw.append(w0, [123, 34, 115, 99, 104, 101, 109, 97, 95, 118, 101, 114, 115, 105, 111, 110, 34, 58, 34, 109, 110, 99, 115, 46, 114, 101, 99, 111, 110, 99, 105, 108, 101, 45, 112, 108, 97, 110, 47, 49, 34]);
+    let w2: bw.ByteWriter = put_opt_projection(w1, req);
+    let w3: bw.ByteWriter = bw.append(w2, [44, 34, 103, 97, 116, 101, 34, 58]);
+    let w4: bw.ByteWriter = bw.put_u64(w3, plan.gate);
+    let w5: bw.ByteWriter = bw.append(w4, [44, 34, 103, 97, 116, 101, 95, 110, 97, 109, 101, 34, 58, 34]);
+    let w6: bw.ByteWriter = bw.append(w5, gate_name_bytes(plan.gate));
+    let w7: bw.ByteWriter = bw.append(w6, [34, 44, 34, 103, 97, 116, 101, 95, 114, 101, 97, 115, 111, 110, 34, 58]);
+    let w8: bw.ByteWriter = bw.put_u64(w7, plan.gate_reason);
+    let w9: bw.ByteWriter = bw.append(w8, [44, 34, 103, 97, 116, 101, 95, 114, 101, 97, 115, 111, 110, 95, 110, 97, 109, 101, 34, 58, 34]);
+    let w10: bw.ByteWriter = bw.append(w9, gate_reason_name_bytes(plan.gate_reason));
+    let w11: bw.ByteWriter = bw.append(w10, [34, 44, 34, 97, 99, 116, 105, 111, 110, 34, 58]);
+    let w12: bw.ByteWriter = bw.put_u64(w11, plan.action);
+    let w13: bw.ByteWriter = bw.append(w12, [44, 34, 97, 99, 116, 105, 111, 110, 95, 110, 97, 109, 101, 34, 58, 34]);
+    let w14: bw.ByteWriter = bw.append(w13, action_name_bytes(plan.action));
+    let w15: bw.ByteWriter = bw.append(w14, [34, 44, 34, 114, 101, 97, 115, 111, 110, 34, 58]);
+    let w16: bw.ByteWriter = bw.put_u64(w15, plan.reason);
+    let w17: bw.ByteWriter = bw.append(w16, [44, 34, 114, 101, 97, 115, 111, 110, 95, 110, 97, 109, 101, 34, 58, 34]);
+    let w18: bw.ByteWriter = bw.append(w17, reason_name_bytes(plan.reason));
+    let w19: bw.ByteWriter = bw.append(w18, [34, 44, 34, 110, 101, 119, 95, 99, 97, 110, 111, 110, 105, 99, 97, 108, 34, 58]);
+    let w20: bw.ByteWriter = bw.put_u64(w19, plan.new_canonical);
+    let w21: bw.ByteWriter = bw.append(w20, [44, 34, 110, 101, 119, 95, 111, 98, 115, 101, 114, 118, 101, 100, 34, 58]);
+    let w22: bw.ByteWriter = bw.put_u64(w21, plan.new_observed);
+    let w23: bw.ByteWriter = bw.append(w22, [44, 34, 112, 117, 98, 108, 105, 115, 104, 34, 58]);
+    let w24: bw.ByteWriter = put_bool(w23, plan.publish);
+    let w25: bw.ByteWriter = bw.append(w24, [44, 34, 112, 117, 98, 108, 105, 115, 104, 95, 114, 101, 97, 115, 111, 110, 34, 58]);
+    let w26: bw.ByteWriter = bw.put_u64(w25, plan.publish_reason);
+    let w27: bw.ByteWriter = bw.append(w26, [44, 34, 119, 97, 107, 101, 117, 112, 95, 109, 115, 34, 58]);
+    let w28: bw.ByteWriter = bw.put_i64(w27, plan.wakeup_ms);
+    let w29: bw.ByteWriter = bw.append(w28, [44, 34, 101, 120, 101, 99, 117, 116, 101, 34, 58]);
+    let w30: bw.ByteWriter = put_bool(w29, plan.execute);
+    let w31: bw.ByteWriter = bw.append(w30, [125, 10]);
+    return app.success(bw.finish(w31));
+}
+
+fn handle_adopt(req: [byte; up_to 1024]) -> (result: app.ApplicationExit) {
+    if jc.json_is_object(req) == false {
+        return app.failure([114, 101, 99, 111, 110, 99, 105, 108, 101, 32, 97, 100, 111, 112, 116, 32, 102, 97, 105, 108, 101, 100, 58, 32, 114, 101, 113, 117, 101, 115, 116, 32, 109, 117, 115, 116, 32, 98, 101, 32, 97, 32, 74, 83, 79, 78, 32, 111, 98, 106, 101, 99, 116, 10], 2);
+    }
+    let f_obs: jc.JsonInt = jc.json_extract_i64(req, [111, 98, 115, 101, 114, 118, 101, 100, 95, 103, 101, 110]);
+    let f_reg: jc.JsonInt = jc.json_extract_i64(req, [114, 101, 103, 101, 110, 101, 114, 97, 116, 101, 100, 95, 103, 101, 110]);
+    let f_can: jc.JsonInt = jc.json_extract_i64(req, [99, 97, 110, 111, 110, 105, 99, 97, 108, 95, 103, 101, 110]);
+    if f_obs.valid == false || f_reg.valid == false || f_can.valid == false {
+        return app.failure([114, 101, 99, 111, 110, 99, 105, 108, 101, 32, 97, 100, 111, 112, 116, 32, 102, 97, 105, 108, 101, 100, 58, 32, 109, 105, 115, 115, 105, 110, 103, 32, 111, 114, 32, 105, 110, 118, 97, 108, 105, 100, 32, 105, 110, 116, 101, 103, 101, 114, 32, 102, 105, 101, 108, 100, 10], 2);
+    }
+    if f_obs.value < 0 || f_reg.value < 0 || f_can.value < 0 {
+        return app.failure([114, 101, 99, 111, 110, 99, 105, 108, 101, 32, 97, 100, 111, 112, 116, 32, 102, 97, 105, 108, 101, 100, 58, 32, 110, 101, 103, 97, 116, 105, 118, 101, 32, 103, 101, 110, 101, 114, 97, 116, 105, 111, 110, 10], 2);
+    }
+    let dec: recon.AdoptDecision = recon.adopt_observed(
+        f_obs.value as u64,
+        f_reg.value as u64,
+        f_can.value as u64
+    );
+    let w0: bw.ByteWriter = bw.open();
+    let w1: bw.ByteWriter = bw.append(w0, [123, 34, 115, 99, 104, 101, 109, 97, 95, 118, 101, 114, 115, 105, 111, 110, 34, 58, 34, 109, 110, 99, 115, 46, 97, 100, 111, 112, 116, 45, 100, 101, 99, 105, 115, 105, 111, 110, 47, 49, 34]);
+    let w2: bw.ByteWriter = put_opt_projection(w1, req);
+    let w3: bw.ByteWriter = bw.append(w2, [44, 34, 97, 99, 99, 101, 112, 116, 34, 58]);
+    let w4: bw.ByteWriter = put_bool(w3, dec.accept);
+    let w5: bw.ByteWriter = bw.append(w4, [44, 34, 110, 101, 119, 95, 111, 98, 115, 101, 114, 118, 101, 100, 34, 58]);
+    let w6: bw.ByteWriter = bw.put_u64(w5, dec.new_observed);
+    let w7: bw.ByteWriter = bw.append(w6, [44, 34, 114, 101, 97, 115, 111, 110, 34, 58]);
+    let w8: bw.ByteWriter = bw.put_u64(w7, dec.reason);
+    let w9: bw.ByteWriter = bw.append(w8, [44, 34, 114, 101, 97, 115, 111, 110, 95, 110, 97, 109, 101, 34, 58, 34]);
+    let w10: bw.ByteWriter = bw.append(w9, adopt_reason_name_bytes(dec.reason));
+    let w11: bw.ByteWriter = bw.append(w10, [34, 125, 10]);
+    return app.success(bw.finish(w11));
+}
+
+fn handle_revisit(req: [byte; up_to 1024]) -> (result: app.ApplicationExit) {
+    if jc.json_is_object(req) == false {
+        return app.failure([114, 101, 99, 111, 110, 99, 105, 108, 101, 32, 114, 101, 118, 105, 115, 105, 116, 32, 102, 97, 105, 108, 101, 100, 58, 32, 114, 101, 113, 117, 101, 115, 116, 32, 109, 117, 115, 116, 32, 98, 101, 32, 97, 32, 74, 83, 79, 78, 32, 111, 98, 106, 101, 99, 116, 10], 2);
+    }
+    let f_wait: jc.JsonInt = jc.json_extract_i64(req, [119, 97, 105, 116]);
+    let f_event: jc.JsonInt = jc.json_extract_i64(req, [101, 118, 101, 110, 116]);
+    if f_wait.valid == false || f_event.valid == false {
+        return app.failure([114, 101, 99, 111, 110, 99, 105, 108, 101, 32, 114, 101, 118, 105, 115, 105, 116, 32, 102, 97, 105, 108, 101, 100, 58, 32, 109, 105, 115, 115, 105, 110, 103, 32, 111, 114, 32, 105, 110, 118, 97, 108, 105, 100, 32, 105, 110, 116, 101, 103, 101, 114, 32, 102, 105, 101, 108, 100, 10], 2);
+    }
+    if f_wait.value < 0 || f_event.value < 0 {
+        return app.failure([114, 101, 99, 111, 110, 99, 105, 108, 101, 32, 114, 101, 118, 105, 115, 105, 116, 32, 102, 97, 105, 108, 101, 100, 58, 32, 110, 101, 103, 97, 116, 105, 118, 101, 32, 99, 111, 100, 101, 10], 2);
+    }
+    let wait_u: u64 = f_wait.value as u64;
+    let event_u: u64 = f_event.value as u64;
+    let dec: bool = proj.revisit_tick(wait_u, event_u);
+    let w0: bw.ByteWriter = bw.open();
+    let w1: bw.ByteWriter = bw.append(w0, [123, 34, 115, 99, 104, 101, 109, 97, 95, 118, 101, 114, 115, 105, 111, 110, 34, 58, 34, 109, 110, 99, 115, 46, 114, 101, 118, 105, 115, 105, 116, 45, 100, 101, 99, 105, 115, 105, 111, 110, 47, 49, 34]);
+    let w2: bw.ByteWriter = put_opt_projection(w1, req);
+    let w3: bw.ByteWriter = bw.append(w2, [44, 34, 119, 97, 105, 116, 34, 58]);
+    let w4: bw.ByteWriter = bw.put_u64(w3, wait_u);
+    let w5: bw.ByteWriter = bw.append(w4, [44, 34, 119, 97, 105, 116, 95, 110, 97, 109, 101, 34, 58, 34]);
+    let w6: bw.ByteWriter = bw.append(w5, wait_name_bytes(wait_u));
+    let w7: bw.ByteWriter = bw.append(w6, [34, 44, 34, 101, 118, 101, 110, 116, 34, 58]);
+    let w8: bw.ByteWriter = bw.put_u64(w7, event_u);
+    let w9: bw.ByteWriter = bw.append(w8, [44, 34, 101, 118, 101, 110, 116, 95, 110, 97, 109, 101, 34, 58, 34]);
+    let w10: bw.ByteWriter = bw.append(w9, event_name_bytes(event_u));
+    let w11: bw.ByteWriter = bw.append(w10, [34, 44, 34, 114, 101, 118, 105, 115, 105, 116, 34, 58]);
+    let w12: bw.ByteWriter = put_bool(w11, dec);
+    let w13: bw.ByteWriter = bw.append(w12, [125, 10]);
+    return app.success(bw.finish(w13));
+}
+
+fn main(ctx: app.ApplicationContext) -> (result: app.ApplicationExit) {
+    if ctx.argv.len < 1 {
+        return app.failure([117, 115, 97, 103, 101, 58, 32, 109, 110, 99, 115, 45, 97, 117, 116, 111, 109, 97, 116, 105, 111, 110, 45, 114, 101, 99, 111, 110, 99, 105, 108, 101, 32, 60, 112, 108, 97, 110, 124, 97, 100, 111, 112, 116, 124, 114, 101, 118, 105, 115, 105, 116, 62, 32, 40, 74, 83, 79, 78, 32, 111, 110, 32, 115, 116, 100, 105, 110, 41, 10], 2);
+    }
+    let verb: [byte; up_to 1024] = ctx.argv[0];
+    if jc.bytes_eq_1024(verb, [112, 108, 97, 110]) {
+        return handle_plan(ctx.stdin);
+    }
+    if jc.bytes_eq_1024(verb, [97, 100, 111, 112, 116]) {
+        return handle_adopt(ctx.stdin);
+    }
+    if jc.bytes_eq_1024(verb, [114, 101, 118, 105, 115, 105, 116]) {
+        return handle_revisit(ctx.stdin);
+    }
+    return app.failure([114, 101, 99, 111, 110, 99, 105, 108, 101, 32, 102, 97, 105, 108, 101, 100, 58, 32, 117, 110, 107, 110, 111, 119, 110, 32, 118, 101, 114, 98, 32, 40, 101, 120, 112, 101, 99, 116, 101, 100, 32, 112, 108, 97, 110, 124, 97, 100, 111, 112, 116, 124, 114, 101, 118, 105, 115, 105, 116, 41, 10], 2);
+}

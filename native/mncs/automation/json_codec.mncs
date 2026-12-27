@@ -1,0 +1,313 @@
+mncs 0.19;
+
+// mncs.automation.json_codec.v1 — bounded JSON key/value extraction and
+// validation helpers for native Automation applications.
+//
+// Operates over up_to 1024-byte JSON documents without allocation or host
+// bridges. Uses `iterate i over slice` so cost is proportional to actual
+// document and key length, staying well within default VM step budgets.
+module mncs.automation.json_codec.v1;
+
+record JsonInt {
+    found: bool,
+    valid: bool,
+    value: i64
+}
+
+record JsonBool {
+    found: bool,
+    valid: bool,
+    value: bool
+}
+
+record JsonStr {
+    found: bool,
+    valid: bool,
+    len: u64,
+    data: [byte; 64]
+}
+
+fn byte_at_safe(buf: [byte; up_to 1024], pos: u64) -> (result: byte) {
+    if pos >= buf.len {
+        return 0;
+    }
+    return buf[pos];
+}
+
+fn key_byte_safe(key: [byte; up_to 64], pos: u64) -> (result: byte) {
+    if pos >= key.len {
+        return 0;
+    }
+    return key[pos];
+}
+
+fn is_ws(b: byte) -> (result: bool) {
+    return b == 32 || b == 9 || b == 10 || b == 13;
+}
+
+fn is_digit(b: byte) -> (result: bool) {
+    return b >= 48 && b <= 57;
+}
+
+fn eq_step_1024(ok: bool, a: [byte; up_to 1024], b: [byte; up_to 1024], i: u64) -> (result: bool) {
+    if ok == false || i >= a.len {
+        return ok;
+    }
+    return a[i] == b[i];
+}
+
+fn bytes_eq_1024(a: [byte; up_to 1024], b: [byte; up_to 1024]) -> (result: bool) {
+    if a.len != b.len {
+        return false;
+    }
+    iterate i over a carrying ok: bool = true {
+        next ok = eq_step_1024(ok, a, b, i);
+    }
+    return ok;
+}
+
+fn eq_step_64(ok: bool, a: [byte; up_to 64], b: [byte; up_to 64], i: u64) -> (result: bool) {
+    if ok == false || i >= a.len {
+        return ok;
+    }
+    return a[i] == b[i];
+}
+
+fn bytes_eq_64(a: [byte; up_to 64], b: [byte; up_to 64]) -> (result: bool) {
+    if a.len != b.len {
+        return false;
+    }
+    iterate i over a carrying ok: bool = true {
+        next ok = eq_step_64(ok, a, b, i);
+    }
+    return ok;
+}
+
+fn key_match_step(ok: bool, buf: [byte; up_to 1024], pos: u64, key: [byte; up_to 64], j: u64) -> (result: bool) {
+    if ok == false {
+        return false;
+    }
+    return byte_at_safe(buf, pos +% 1 +% j) == key_byte_safe(key, j);
+}
+
+fn match_key_at(buf: [byte; up_to 1024], pos: u64, key: [byte; up_to 64]) -> (result: bool) {
+    if pos +% key.len +% 2 > buf.len {
+        return false;
+    }
+    if byte_at_safe(buf, pos) != 34 {
+        return false;
+    }
+    if byte_at_safe(buf, pos +% key.len +% 1) != 34 {
+        return false;
+    }
+    iterate j over key carrying ok: bool = true {
+        next ok = key_match_step(ok, buf, pos, key, j);
+    }
+    return ok;
+}
+
+fn skip_ws_step(buf: [byte; up_to 1024], p: u64) -> (result: u64) {
+    if p >= buf.len {
+        return p;
+    }
+    if is_ws(byte_at_safe(buf, p)) {
+        return p +% 1;
+    }
+    return p;
+}
+
+fn skip_ws(buf: [byte; up_to 1024], start: u64) -> (result: u64) {
+    iterate step up_to 32 carrying p: u64 = start {
+        next p = skip_ws_step(buf, p);
+    }
+    return p;
+}
+
+fn find_val_step(found_pos: u64, buf: [byte; up_to 1024], key: [byte; up_to 64], i: u64) -> (result: u64) {
+    if found_pos < 1024 {
+        return found_pos;
+    }
+    if byte_at_safe(buf, i) != 34 {
+        return found_pos;
+    }
+    if match_key_at(buf, i, key) == false {
+        return found_pos;
+    }
+    let after_key: u64 = skip_ws(buf, i +% key.len +% 2);
+    if after_key >= buf.len {
+        return found_pos;
+    }
+    if byte_at_safe(buf, after_key) != 58 {
+        return found_pos;
+    }
+    return skip_ws(buf, after_key +% 1);
+}
+
+// Find the start offset of the JSON value associated with `"key": <val>`.
+// Returns 1024 when not found.
+fn find_value_start(buf: [byte; up_to 1024], key: [byte; up_to 64]) -> (result: u64) {
+    iterate i over buf carrying found_pos: u64 = 1024 {
+        next found_pos = find_val_step(found_pos, buf, key, i);
+    }
+    return found_pos;
+}
+
+fn json_has_key(buf: [byte; up_to 1024], key: [byte; up_to 64]) -> (result: bool) {
+    return find_value_start(buf, key) < buf.len;
+}
+
+record IntParseAcc {
+    pos: u64,
+    val: u64,
+    digits: u64,
+    done: bool,
+    bad: bool
+}
+
+fn int_parse_step(acc: IntParseAcc, buf: [byte; up_to 1024]) -> (result: IntParseAcc) {
+    if acc.done {
+        return acc;
+    }
+    if acc.pos >= buf.len {
+        return IntParseAcc { pos: acc.pos, val: acc.val, digits: acc.digits, done: true, bad: acc.bad };
+    }
+    let ch: byte = byte_at_safe(buf, acc.pos);
+    if is_digit(ch) {
+        let d: u64 = (ch as u64) -% 48;
+        if acc.val > 922337203685477580 {
+            return IntParseAcc { pos: acc.pos +% 1, val: acc.val, digits: acc.digits +% 1, done: true, bad: true };
+        }
+        return IntParseAcc { pos: acc.pos +% 1, val: acc.val *% 10 +% d, digits: acc.digits +% 1, done: false, bad: acc.bad };
+    }
+    if ch == 44 || ch == 125 || ch == 93 || is_ws(ch) {
+        return IntParseAcc { pos: acc.pos, val: acc.val, digits: acc.digits, done: true, bad: acc.bad };
+    }
+    return IntParseAcc { pos: acc.pos, val: acc.val, digits: acc.digits, done: true, bad: true };
+}
+
+fn json_extract_i64(buf: [byte; up_to 1024], key: [byte; up_to 64]) -> (result: JsonInt) {
+    let start: u64 = find_value_start(buf, key);
+    if start >= buf.len {
+        return JsonInt { found: false, valid: false, value: 0 };
+    }
+    let first: byte = byte_at_safe(buf, start);
+    let neg: bool = first == 45;
+    let num_start: u64 = select(neg, start +% 1, start);
+    let init: IntParseAcc = IntParseAcc {
+        pos: num_start,
+        val: 0,
+        digits: 0,
+        done: false,
+        bad: false
+    };
+    iterate step up_to 24 carrying acc: IntParseAcc = init {
+        next acc = int_parse_step(acc, buf);
+    }
+    if acc.bad || acc.digits == 0 {
+        return JsonInt { found: true, valid: false, value: 0 };
+    }
+    let signed_val: i64 = select(neg, 0 -% (acc.val as i64), acc.val as i64);
+    return JsonInt { found: true, valid: true, value: signed_val };
+}
+
+fn json_extract_bool(buf: [byte; up_to 1024], key: [byte; up_to 64]) -> (result: JsonBool) {
+    let start: u64 = find_value_start(buf, key);
+    if start >= buf.len {
+        return JsonBool { found: false, valid: false, value: false };
+    }
+    if start +% 4 <= buf.len {
+        let is_t: bool = byte_at_safe(buf, start) == 116
+            && byte_at_safe(buf, start +% 1) == 114
+            && byte_at_safe(buf, start +% 2) == 117
+            && byte_at_safe(buf, start +% 3) == 101;
+        if is_t {
+            return JsonBool { found: true, valid: true, value: true };
+        }
+    }
+    if start +% 5 <= buf.len {
+        let is_f: bool = byte_at_safe(buf, start) == 102
+            && byte_at_safe(buf, start +% 1) == 97
+            && byte_at_safe(buf, start +% 2) == 108
+            && byte_at_safe(buf, start +% 3) == 115
+            && byte_at_safe(buf, start +% 4) == 101;
+        if is_f {
+            return JsonBool { found: true, valid: true, value: false };
+        }
+    }
+    return JsonBool { found: true, valid: false, value: false };
+}
+
+record StrParseAcc {
+    pos: u64,
+    out: [byte; 64],
+    len: u64,
+    done: bool,
+    valid: bool
+}
+
+fn str_parse_step(acc: StrParseAcc, buf: [byte; up_to 1024]) -> (result: StrParseAcc) {
+    if acc.done {
+        return acc;
+    }
+    if acc.pos >= buf.len {
+        return StrParseAcc { pos: acc.pos, out: acc.out, len: acc.len, done: true, valid: false };
+    }
+    let ch: byte = byte_at_safe(buf, acc.pos);
+    if ch == 34 {
+        return StrParseAcc { pos: acc.pos +% 1, out: acc.out, len: acc.len, done: true, valid: true };
+    }
+    if acc.len < 64 {
+        return StrParseAcc {
+            pos: acc.pos +% 1,
+            out: replace(acc.out, acc.len, ch),
+            len: acc.len +% 1,
+            done: false,
+            valid: false
+        };
+    }
+    return StrParseAcc { pos: acc.pos, out: acc.out, len: acc.len, done: true, valid: false };
+}
+
+fn json_extract_str(buf: [byte; up_to 1024], key: [byte; up_to 64]) -> (result: JsonStr) {
+    let empty: [byte; 64] = [0; 64];
+    let start: u64 = find_value_start(buf, key);
+    if start >= buf.len {
+        return JsonStr { found: false, valid: false, len: 0, data: empty };
+    }
+    if byte_at_safe(buf, start) != 34 {
+        return JsonStr { found: true, valid: false, len: 0, data: empty };
+    }
+    let init: StrParseAcc = StrParseAcc {
+        pos: start +% 1,
+        out: empty,
+        len: 0,
+        done: false,
+        valid: false
+    };
+    iterate step up_to 65 carrying acc: StrParseAcc = init {
+        next acc = str_parse_step(acc, buf);
+    }
+    return JsonStr { found: true, valid: acc.valid, len: acc.len, data: acc.out };
+}
+
+fn last_non_ws_step(last: byte, buf: [byte; up_to 1024], i: u64) -> (result: byte) {
+    let b: byte = byte_at_safe(buf, i);
+    if is_ws(b) == false {
+        return b;
+    }
+    return last;
+}
+
+fn json_is_object(buf: [byte; up_to 1024]) -> (result: bool) {
+    let first: u64 = skip_ws(buf, 0);
+    if first >= buf.len {
+        return false;
+    }
+    if byte_at_safe(buf, first) != 123 {
+        return false;
+    }
+    iterate i over buf carrying last: byte = 0 {
+        next last = last_non_ws_step(last, buf, i);
+    }
+    return last == 125;
+}
