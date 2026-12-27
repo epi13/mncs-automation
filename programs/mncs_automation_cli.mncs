@@ -109,35 +109,16 @@ fn append_chunk_step(ok: bool, idx: u64, data: [byte; up_to 1024], chunk_idx: u6
     return written == chunk.len;
 }
 
-// Atomic write: create tmp with first <=64B chunk, append remaining <=64B chunks,
-// fsync tmp, atomic rename to target, fsync target.
+// Checked atomic write via mncs.platform.fs_durable.v1 (multi-chunk <=1024B,
+// staged readback, pre/post fs_sync_at + dir barrier, final readback).
 fn write_file_atomic(target: [byte; up_to 64], tmp: [byte; up_to 64], data: [byte; up_to 1024]) -> (ok: bool)
     capability fs_root
     effect fs_list authorized_by fs_root
+    effect fs_read authorized_by fs_root
     effect fs_write authorized_by fs_root
 {
-    let old_tmp: u64 = fsd.fs_find_entry(tmp);
-    if old_tmp < 1024 {
-        let _: u64 = fs_delete_at(old_tmp);
-    }
-    let first: [byte; up_to 64] = slice_chunk_64(data, 0);
-    let idx: u64 = fs_create_file(tmp, first);
-    if idx >= 1024 {
-        return false;
-    }
-    iterate step up_to 15 carrying ok_app: bool = true {
-        next ok_app = append_chunk_step(ok_app, idx, data, step +% 1);
-    }
-    if ok_app == false {
-        return false;
-    }
-    let _: u64 = fs_sync_at(idx);
-    let final_idx: u64 = fs_rename_at(idx, target);
-    if final_idx >= 1024 {
-        return false;
-    }
-    let _: u64 = fs_sync_at(final_idx);
-    return true;
+    let r: fsd.DurableOpReceipt = fsd.fs_durable_replace_1024(target, tmp, data);
+    return r.status == 0;
 }
 
 fn append_file_durable(target: [byte; up_to 64], line: [byte; up_to 1024]) -> (ok: bool)
@@ -150,8 +131,8 @@ fn append_file_durable(target: [byte; up_to 64], line: [byte; up_to 1024]) -> (o
         iterate step up_to 16 carrying ok_app: bool = true {
             next ok_app = append_chunk_step(ok_app, existing, line, step);
         }
-        let _: u64 = fs_sync_at(existing);
-        return ok_app;
+        let synced: u64 = fs_sync_at(existing);
+        return ok_app && synced > 0;
     }
     let first: [byte; up_to 64] = slice_chunk_64(line, 0);
     let idx: u64 = fs_create_file(target, first);
@@ -161,8 +142,8 @@ fn append_file_durable(target: [byte; up_to 64], line: [byte; up_to 1024]) -> (o
     iterate step up_to 15 carrying ok_app2: bool = true {
         next ok_app2 = append_chunk_step(ok_app2, idx, line, step +% 1);
     }
-    let _: u64 = fs_sync_at(idx);
-    return ok_app2;
+    let synced2: u64 = fs_sync_at(idx);
+    return ok_app2 && synced2 > 0;
 }
 
 fn read_chunk_step(w: bw.ByteWriter, idx: u64, chunk_idx: u64, total: u64) -> (result: bw.ByteWriter)
@@ -394,7 +375,10 @@ fn recover_one_entry(count: u64, idx: u64, total: u64) -> (recovered: u64)
     }
     let aid: [byte; 13] = extract_aid_from_state_name(name);
     let rec: [byte; up_to 1024] = format_recovery_record(aid, st.definition_revision, st.pending_seq, st.pending_started_ms);
-    let _: bool = append_file_durable(occ_filename(aid), rec);
+    let occ_ok: bool = append_file_durable(occ_filename(aid), rec);
+    if occ_ok == false {
+        return count;
+    }
     let cleared: mdl.AutoState = mdl.AutoState {
         exists: true,
         definition_revision: st.definition_revision,
@@ -408,7 +392,10 @@ fn recover_one_entry(count: u64, idx: u64, total: u64) -> (recovered: u64)
         pending_started_ms: 0,
         blocked: st.blocked
     };
-    let _: bool = write_file_atomic(state_filename(aid), tmp_filename([116, 109, 112, 115, 116, 95], aid), mdl.serialize_state_json(aid, cleared));
+    let st_ok: bool = write_file_atomic(state_filename(aid), tmp_filename([116, 109, 112, 115, 116, 95], aid), mdl.serialize_state_json(aid, cleared));
+    if st_ok == false {
+        return count;
+    }
     return count +% 1;
 }
 
@@ -419,7 +406,7 @@ fn recover_all() -> (recovered: u64)
     effect fs_write authorized_by fs_root
 {
     let total: u64 = fs_list_count();
-    iterate idx up_to 64 carrying count: u64 = 0 {
+    iterate idx up_to 1024 carrying count: u64 = 0 {
         next count = recover_one_entry(count, idx, total);
     }
     return count;
@@ -441,6 +428,7 @@ fn cmd_define(ctx: app.ApplicationContext) -> (result: app.ApplicationExit)
     capability fs_root
     capability clock_cap
     effect fs_list authorized_by fs_root
+    effect fs_read authorized_by fs_root
     effect fs_write authorized_by fs_root
     effect clock_read authorized_by clock_cap
 {
@@ -459,7 +447,10 @@ fn cmd_define(ctx: app.ApplicationContext) -> (result: app.ApplicationExit)
     let st_file: [byte; up_to 64] = state_filename(d.aid);
     if fsd.fs_find_entry(st_file) >= 1024 {
         let st: mdl.AutoState = mdl.fresh_state(d.revision);
-        let _: bool = write_file_atomic(st_file, tmp_filename([116, 109, 112, 115, 116, 95], d.aid), mdl.serialize_state_json(d.aid, st));
+        let ok_st: bool = write_file_atomic(st_file, tmp_filename([116, 109, 112, 115, 116, 95], d.aid), mdl.serialize_state_json(d.aid, st));
+        if ok_st == false {
+            return app.failure([100, 101, 102, 105, 110, 101, 58, 32, 102, 97, 105, 108, 101, 100, 32, 116, 111, 32, 119, 114, 105, 116, 101, 32, 115, 116, 97, 116, 101, 10], 1);
+        }
     }
     let w0: bw.ByteWriter = bw.open();
     let w1: bw.ByteWriter = bw.append(w0, [123, 34, 97, 117, 116, 111, 109, 97, 116, 105, 111, 110, 34, 58, 34]);
@@ -515,9 +506,13 @@ fn cmd_list() -> (result: app.ApplicationExit)
     effect fs_list authorized_by fs_root
     effect fs_read authorized_by fs_root
 {
-    let total: u64 = fs_list_count();
+    let bound: fsd.ScanBoundCheck = fsd.fs_scan_bound_check(1024);
+    if bound.ok == false {
+        return app.failure([108, 105, 115, 116, 58, 32, 115, 99, 97, 110, 32, 98, 111, 117, 110, 100, 32, 101, 120, 99, 101, 101, 100, 101, 100, 10], 1);
+    }
+    let total: u64 = bound.total_entries;
     let w0: bw.ByteWriter = bw.put(bw.open(), 91);
-    iterate idx up_to 64 carrying w: bw.ByteWriter = w0 {
+    iterate idx up_to 1024 carrying w: bw.ByteWriter = w0 {
         next w = list_step(w, idx, total);
     }
     let w_end: bw.ByteWriter = bw.append(w, [93, 10]);
@@ -547,7 +542,10 @@ fn cmd_set_lifecycle(ctx: app.ApplicationContext, new_lc: u64) -> (result: app.A
         history_bound: d.history_bound, expires_ms: d.expires_ms,
         created_ms: d.created_ms, updated_ms: d.updated_ms, authorized: d.authorized
     };
-    let _: bool = write_file_atomic(def_filename(aid), tmp_filename([116, 109, 112, 100, 101, 102, 95], aid), mdl.serialize_def_json(updated));
+    let ok_w: bool = write_file_atomic(def_filename(aid), tmp_filename([116, 109, 112, 100, 101, 102, 95], aid), mdl.serialize_def_json(updated));
+    if ok_w == false {
+        return app.failure([108, 105, 102, 101, 99, 121, 99, 108, 101, 58, 32, 119, 114, 105, 116, 101, 32, 102, 97, 105, 108, 101, 100, 10], 1);
+    }
     let w0: bw.ByteWriter = bw.open();
     let w1: bw.ByteWriter = bw.append(w0, [123, 34, 97, 117, 116, 111, 109, 97, 116, 105, 111, 110, 34, 58, 34]);
     let w2: bw.ByteWriter = bw.append(w1, aid[0..13]);
@@ -593,9 +591,15 @@ fn cmd_update(ctx: app.ApplicationContext) -> (result: app.ApplicationExit)
         expires_ms: incoming.expires_ms, created_ms: old.created_ms, updated_ms: now_ms,
         authorized: incoming.authorized
     };
-    let _: bool = write_file_atomic(def_filename(aid), tmp_filename([116, 109, 112, 100, 101, 102, 95], aid), mdl.serialize_def_json(bumped));
+    let ok_d: bool = write_file_atomic(def_filename(aid), tmp_filename([116, 109, 112, 100, 101, 102, 95], aid), mdl.serialize_def_json(bumped));
+    if ok_d == false {
+        return app.failure([117, 112, 100, 97, 116, 101, 58, 32, 119, 114, 105, 116, 101, 32, 102, 97, 105, 108, 101, 100, 10], 1);
+    }
     let reset_st: mdl.AutoState = mdl.fresh_state(new_rev);
-    let _: bool = write_file_atomic(state_filename(aid), tmp_filename([116, 109, 112, 115, 116, 95], aid), mdl.serialize_state_json(aid, reset_st));
+    let ok_s: bool = write_file_atomic(state_filename(aid), tmp_filename([116, 109, 112, 115, 116, 95], aid), mdl.serialize_state_json(aid, reset_st));
+    if ok_s == false {
+        return app.failure([117, 112, 100, 97, 116, 101, 58, 32, 115, 116, 97, 116, 101, 32, 119, 114, 105, 116, 101, 32, 102, 97, 105, 108, 101, 100, 10], 1);
+    }
     let w0: bw.ByteWriter = bw.open();
     let w1: bw.ByteWriter = bw.append(w0, [123, 34, 97, 117, 116, 111, 109, 97, 116, 105, 111, 110, 34, 58, 34]);
     let w2: bw.ByteWriter = bw.append(w1, aid[0..13]);
@@ -632,7 +636,10 @@ fn cmd_revalidate(ctx: app.ApplicationContext) -> (result: app.ApplicationExit)
         history_bound: old.history_bound, expires_ms: old.expires_ms,
         created_ms: old.created_ms, updated_ms: now_ms, authorized: true
     };
-    let _: bool = write_file_atomic(def_filename(aid), tmp_filename([116, 109, 112, 100, 101, 102, 95], aid), mdl.serialize_def_json(bumped));
+    let ok_rd: bool = write_file_atomic(def_filename(aid), tmp_filename([116, 109, 112, 100, 101, 102, 95], aid), mdl.serialize_def_json(bumped));
+    if ok_rd == false {
+        return app.failure([114, 101, 118, 97, 108, 105, 100, 97, 116, 101, 58, 32, 119, 114, 105, 116, 101, 32, 102, 97, 105, 108, 101, 100, 10], 1);
+    }
     let st: mdl.AutoState = mdl.parse_state_json(read_file_bytes(state_filename(aid)));
     let cleared: mdl.AutoState = mdl.AutoState {
         exists: true, definition_revision: new_rev, prev_seq: st.prev_seq,
@@ -641,7 +648,10 @@ fn cmd_revalidate(ctx: app.ApplicationContext) -> (result: app.ApplicationExit)
         has_pending: st.has_pending, pending_seq: st.pending_seq,
         pending_started_ms: st.pending_started_ms, blocked: false
     };
-    let _: bool = write_file_atomic(state_filename(aid), tmp_filename([116, 109, 112, 115, 116, 95], aid), mdl.serialize_state_json(aid, cleared));
+    let ok_rs: bool = write_file_atomic(state_filename(aid), tmp_filename([116, 109, 112, 115, 116, 95], aid), mdl.serialize_state_json(aid, cleared));
+    if ok_rs == false {
+        return app.failure([114, 101, 118, 97, 108, 105, 100, 97, 116, 101, 58, 32, 115, 116, 97, 116, 101, 32, 119, 114, 105, 116, 101, 32, 102, 97, 105, 108, 101, 100, 10], 1);
+    }
     let w0: bw.ByteWriter = bw.open();
     let w1: bw.ByteWriter = bw.append(w0, [123, 34, 97, 117, 116, 111, 109, 97, 116, 105, 111, 110, 34, 58, 34]);
     let w2: bw.ByteWriter = bw.append(w1, aid[0..13]);
@@ -752,13 +762,28 @@ fn cmd_occurrences(ctx: app.ApplicationContext) -> (result: app.ApplicationExit)
     return app.success(raw);
 }
 
+fn lock_filename() -> (result: [byte; up_to 64]) {
+    // "tick.lock"
+    return [116, 105, 99, 107, 46, 108, 111, 99, 107];
+}
+
+fn lock_owner_tag() -> (result: [byte; up_to 64]) {
+    // "auto-tick"
+    return [97, 117, 116, 111, 45, 116, 105, 99, 107];
+}
+
 fn cmd_recover() -> (result: app.ApplicationExit)
     capability fs_root
     effect fs_list authorized_by fs_root
     effect fs_read authorized_by fs_root
     effect fs_write authorized_by fs_root
 {
+    let lk: fsd.DurableOpReceipt = fsd.fs_lock_acquire(lock_filename(), lock_owner_tag());
+    if lk.status != 0 {
+        return app.failure([114, 101, 99, 111, 118, 101, 114, 58, 32, 115, 116, 97, 116, 101, 32, 108, 111, 99, 107, 32, 104, 101, 108, 100, 10], 1);
+    }
     let count: u64 = recover_all();
+    let _: bool = fsd.fs_lock_release(lock_filename());
     let w0: bw.ByteWriter = bw.open();
     let w1: bw.ByteWriter = bw.append(w0, [123, 34, 114, 101, 99, 111, 118, 101, 114, 101, 100, 34, 58]);
     let w2: bw.ByteWriter = bw.put_u64(w1, count);
@@ -772,7 +797,8 @@ record TickAcc {
     waited: u64,
     blocked: u64,
     expired: u64,
-    deduped: u64
+    deduped: u64,
+    errors: u64
 }
 
 fn tick_one_def(
@@ -810,12 +836,14 @@ fn tick_one_def(
     if d.lifecycle != 0 {
         return TickAcc {
             evaluated: acc.evaluated +% 1, fired: acc.fired, waited: acc.waited,
-            blocked: acc.blocked, expired: acc.expired, deduped: acc.deduped
+            blocked: acc.blocked, expired: acc.expired, deduped: acc.deduped,
+            errors: acc.errors
         };
     }
 
     // Expiry check
     if d.expires_ms > 0 && now_ms >= d.expires_ms {
+        let exp_err: u64 = 0;
         if dry_run == false {
             let exp_def: mdl.AutoDef = mdl.AutoDef {
                 valid: true, name_len: d.name_len, name: d.name, aid: d.aid,
@@ -825,18 +853,26 @@ fn tick_one_def(
                 history_bound: d.history_bound, expires_ms: d.expires_ms,
                 created_ms: d.created_ms, updated_ms: d.updated_ms, authorized: d.authorized
             };
-            let _: bool = write_file_atomic(def_filename(d.aid), tmp_filename([116, 109, 112, 100, 101, 102, 95], d.aid), mdl.serialize_def_json(exp_def));
+            let ok_ed: bool = write_file_atomic(def_filename(d.aid), tmp_filename([116, 109, 112, 100, 101, 102, 95], d.aid), mdl.serialize_def_json(exp_def));
             let w0: bw.ByteWriter = bw.open();
             let w1: bw.ByteWriter = bw.append(w0, [123, 34, 111, 99, 99, 117, 114, 114, 101, 110, 99, 101, 95, 105, 100, 34, 58, 34]);
             let w2: bw.ByteWriter = bw.append(w1, d.aid[0..13]);
             let w3: bw.ByteWriter = bw.append(w2, [58, 116, 101, 114, 109, 105, 110, 97, 108, 34, 44, 34, 100, 101, 99, 105, 115, 105, 111, 110, 34, 58, 34, 116, 101, 114, 109, 105, 110, 97, 108, 34, 44, 34, 114, 101, 97, 115, 111, 110, 95, 110, 97, 109, 101, 34, 58, 34, 101, 120, 112, 105, 114, 101, 100, 34, 44, 34, 101, 118, 97, 108, 117, 97, 116, 101, 100, 95, 109, 115, 34, 58]);
             let w4: bw.ByteWriter = bw.put_i64(w3, now_ms);
             let w5: bw.ByteWriter = bw.append(w4, [125, 10]);
-            let _: bool = append_file_durable(occ_filename(d.aid), bw.finish(w5));
+            let ok_eo: bool = append_file_durable(occ_filename(d.aid), bw.finish(w5));
+            if ok_ed == false || ok_eo == false {
+                return TickAcc {
+                    evaluated: acc.evaluated +% 1, fired: acc.fired, waited: acc.waited,
+                    blocked: acc.blocked, expired: acc.expired, deduped: acc.deduped,
+                    errors: acc.errors +% 1
+                };
+            }
         }
         return TickAcc {
             evaluated: acc.evaluated +% 1, fired: acc.fired, waited: acc.waited,
-            blocked: acc.blocked, expired: acc.expired +% 1, deduped: acc.deduped
+            blocked: acc.blocked, expired: acc.expired +% 1, deduped: acc.deduped,
+            errors: acc.errors +% exp_err
         };
     }
 
@@ -854,18 +890,26 @@ fn tick_one_def(
                 wakeup_ms: st.wakeup_ms, has_pending: false, pending_seq: 0,
                 pending_started_ms: 0, blocked: true
             };
-            let _: bool = write_file_atomic(state_filename(d.aid), tmp_filename([116, 109, 112, 115, 116, 95], d.aid), mdl.serialize_state_json(d.aid, blk_st));
+            let ok_bs: bool = write_file_atomic(state_filename(d.aid), tmp_filename([116, 109, 112, 115, 116, 95], d.aid), mdl.serialize_state_json(d.aid, blk_st));
             let w0: bw.ByteWriter = bw.open();
             let w1: bw.ByteWriter = bw.append(w0, [123, 34, 111, 99, 99, 117, 114, 114, 101, 110, 99, 101, 95, 105, 100, 34, 58, 34]);
             let w2: bw.ByteWriter = bw.append(w1, d.aid[0..13]);
             let w3: bw.ByteWriter = bw.append(w2, [58, 98, 108, 111, 99, 107, 101, 100, 34, 44, 34, 100, 101, 99, 105, 115, 105, 111, 110, 34, 58, 34, 98, 108, 111, 99, 107, 101, 100, 34, 44, 34, 114, 101, 97, 115, 111, 110, 95, 110, 97, 109, 101, 34, 58, 34, 117, 110, 97, 117, 116, 104, 111, 114, 105, 122, 101, 100, 34, 44, 34, 101, 118, 97, 108, 117, 97, 116, 101, 100, 95, 109, 115, 34, 58]);
             let w4: bw.ByteWriter = bw.put_i64(w3, now_ms);
             let w5: bw.ByteWriter = bw.append(w4, [125, 10]);
-            let _: bool = append_file_durable(occ_filename(d.aid), bw.finish(w5));
+            let ok_bo: bool = append_file_durable(occ_filename(d.aid), bw.finish(w5));
+            if ok_bs == false || ok_bo == false {
+                return TickAcc {
+                    evaluated: acc.evaluated +% 1, fired: acc.fired, waited: acc.waited,
+                    blocked: acc.blocked +% 1, expired: acc.expired, deduped: acc.deduped,
+                    errors: acc.errors +% 1
+                };
+            }
         }
         return TickAcc {
             evaluated: acc.evaluated +% 1, fired: acc.fired, waited: acc.waited,
-            blocked: acc.blocked +% 1, expired: acc.expired, deduped: acc.deduped
+            blocked: acc.blocked +% 1, expired: acc.expired, deduped: acc.deduped,
+            errors: acc.errors
         };
     }
 
@@ -894,7 +938,8 @@ fn tick_one_def(
             evaluated: acc.evaluated +% 1,
             fired: acc.fired +% select(dec_tick.fire, 1, 0),
             waited: acc.waited +% select(dec_tick.fire, 0, 1),
-            blocked: acc.blocked, expired: acc.expired, deduped: acc.deduped
+            blocked: acc.blocked, expired: acc.expired, deduped: acc.deduped,
+            errors: acc.errors
         };
     }
 
@@ -923,10 +968,11 @@ fn tick_one_def(
             wakeup_ms: next_wakeup, has_pending: false, pending_seq: 0,
             pending_started_ms: 0, blocked: false
         };
-        let _: bool = write_file_atomic(state_filename(d.aid), tmp_filename([116, 109, 112, 115, 116, 95], d.aid), mdl.serialize_state_json(d.aid, wait_st));
+        let ok_ws: bool = write_file_atomic(state_filename(d.aid), tmp_filename([116, 109, 112, 115, 116, 95], d.aid), mdl.serialize_state_json(d.aid, wait_st));
         return TickAcc {
             evaluated: acc.evaluated +% 1, fired: acc.fired, waited: acc.waited +% 1,
-            blocked: acc.blocked, expired: acc.expired, deduped: acc.deduped
+            blocked: acc.blocked, expired: acc.expired, deduped: acc.deduped,
+            errors: acc.errors +% select(ok_ws, 0, 1)
         };
     }
 
@@ -938,10 +984,11 @@ fn tick_one_def(
             wakeup_ms: next_wakeup, has_pending: false, pending_seq: 0,
             pending_started_ms: 0, blocked: false
         };
-        let _: bool = write_file_atomic(state_filename(d.aid), tmp_filename([116, 109, 112, 115, 116, 95], d.aid), mdl.serialize_state_json(d.aid, obs_st));
+        let ok_os: bool = write_file_atomic(state_filename(d.aid), tmp_filename([116, 109, 112, 115, 116, 95], d.aid), mdl.serialize_state_json(d.aid, obs_st));
         return TickAcc {
             evaluated: acc.evaluated +% 1, fired: acc.fired +% 1, waited: acc.waited,
-            blocked: acc.blocked, expired: acc.expired, deduped: acc.deduped
+            blocked: acc.blocked, expired: acc.expired, deduped: acc.deduped,
+            errors: acc.errors +% select(ok_os, 0, 1)
         };
     }
 
@@ -956,14 +1003,16 @@ fn tick_one_def(
             wakeup_ms: next_wakeup, has_pending: false, pending_seq: 0,
             pending_started_ms: 0, blocked: false
         };
-        let _: bool = write_file_atomic(state_filename(d.aid), tmp_filename([116, 109, 112, 115, 116, 95], d.aid), mdl.serialize_state_json(d.aid, dup_st));
+        let ok_ds: bool = write_file_atomic(state_filename(d.aid), tmp_filename([116, 109, 112, 115, 116, 95], d.aid), mdl.serialize_state_json(d.aid, dup_st));
         return TickAcc {
             evaluated: acc.evaluated +% 1, fired: acc.fired, waited: acc.waited,
-            blocked: acc.blocked, expired: acc.expired, deduped: acc.deduped +% 1
+            blocked: acc.blocked, expired: acc.expired, deduped: acc.deduped +% 1,
+            errors: acc.errors +% select(ok_ds, 0, 1)
         };
     }
 
     // AT-MOST-ONCE PROTOCOL STEP 1: Persist durable pending marker BEFORE target dispatch!
+    // MUST succeed before any external target call is issued (zero external calls on failure).
     let pend_st: mdl.AutoState = mdl.AutoState {
         exists: true, definition_revision: d.revision,
         prev_seq: st.prev_seq, last_at_ms: st.last_at_ms,
@@ -971,13 +1020,20 @@ fn tick_one_def(
         wakeup_ms: next_wakeup, has_pending: true,
         pending_seq: dec_tick.seq, pending_started_ms: now_ms, blocked: false
     };
-    let _: bool = write_file_atomic(state_filename(d.aid), tmp_filename([116, 109, 112, 115, 116, 95], d.aid), mdl.serialize_state_json(d.aid, pend_st));
+    let pend_ok: bool = write_file_atomic(state_filename(d.aid), tmp_filename([116, 109, 112, 115, 116, 95], d.aid), mdl.serialize_state_json(d.aid, pend_st));
+    if pend_ok == false {
+        return TickAcc {
+            evaluated: acc.evaluated +% 1, fired: acc.fired, waited: acc.waited,
+            blocked: acc.blocked, expired: acc.expired, deduped: acc.deduped,
+            errors: acc.errors +% 1
+        };
+    }
 
     // AT-MOST-ONCE PROTOCOL STEP 2: Dispatch real external typed target!
     let inv_id: [byte; up_to 1024] = build_inv_id(occ_id);
     let out_status_code: u64 = dispatch_or_skip(target_exe, occ_id, inv_id, d.name[0..d.name_len]);
 
-    // AT-MOST-ONCE PROTOCOL STEP 3: Append fired occurrence + clear pending + advance state atomically!
+    // AT-MOST-ONCE PROTOCOL STEP 3: Checked outcome append + clear pending + advance state atomically!
     let fw0: bw.ByteWriter = bw.open();
     let fw1: bw.ByteWriter = bw.append(fw0, [123, 34, 111, 99, 99, 117, 114, 114, 101, 110, 99, 101, 95, 105, 100, 34, 58, 34]);
     let fw2: bw.ByteWriter = bw.append(fw1, occ_id);
@@ -990,7 +1046,7 @@ fn tick_one_def(
     let fw9: bw.ByteWriter = bw.append(fw8, [44, 34, 111, 117, 116, 99, 111, 109, 101, 95, 115, 116, 97, 116, 117, 115, 34, 58, 34]);
     let fw10: bw.ByteWriter = bw.append(fw9, outcome_name(out_status_code));
     let fw11: bw.ByteWriter = bw.append(fw10, [34, 125, 10]);
-    let _: bool = append_file_durable(occ_filename(d.aid), bw.finish(fw11));
+    let occ_ok: bool = append_file_durable(occ_filename(d.aid), bw.finish(fw11));
 
     let done_st: mdl.AutoState = mdl.AutoState {
         exists: true, definition_revision: d.revision,
@@ -999,9 +1055,10 @@ fn tick_one_def(
         wakeup_ms: next_wakeup, has_pending: false,
         pending_seq: 0, pending_started_ms: 0, blocked: false
     };
-    let _: bool = write_file_atomic(state_filename(d.aid), tmp_filename([116, 109, 112, 115, 116, 95], d.aid), mdl.serialize_state_json(d.aid, done_st));
+    let done_ok: bool = write_file_atomic(state_filename(d.aid), tmp_filename([116, 109, 112, 115, 116, 95], d.aid), mdl.serialize_state_json(d.aid, done_st));
 
     // One-shot transitions to completed
+    let comp_ok: bool = true;
     if d.trig_kind == 0 && d.sched_kind == 0 {
         let comp_def: mdl.AutoDef = mdl.AutoDef {
             valid: true, name_len: d.name_len, name: d.name, aid: d.aid,
@@ -1011,12 +1068,21 @@ fn tick_one_def(
             history_bound: d.history_bound, expires_ms: d.expires_ms,
             created_ms: d.created_ms, updated_ms: d.updated_ms, authorized: d.authorized
         };
-        let _: bool = write_file_atomic(def_filename(d.aid), tmp_filename([116, 109, 112, 100, 101, 102, 95], d.aid), mdl.serialize_def_json(comp_def));
+        let comp_w: bool = write_file_atomic(def_filename(d.aid), tmp_filename([116, 109, 112, 100, 101, 102, 95], d.aid), mdl.serialize_def_json(comp_def));
+        if comp_w == false {
+            return TickAcc {
+                evaluated: acc.evaluated +% 1, fired: acc.fired +% 1, waited: acc.waited,
+                blocked: acc.blocked, expired: acc.expired, deduped: acc.deduped,
+                errors: acc.errors +% 1
+            };
+        }
     }
 
+    let post_err: u64 = select(occ_ok && done_ok && comp_ok, 0, 1);
     return TickAcc {
         evaluated: acc.evaluated +% 1, fired: acc.fired +% 1, waited: acc.waited,
-        blocked: acc.blocked, expired: acc.expired, deduped: acc.deduped
+        blocked: acc.blocked, expired: acc.expired, deduped: acc.deduped,
+        errors: acc.errors +% post_err
     };
 }
 
@@ -1062,9 +1128,13 @@ fn run_single_tick(
     effect fs_write authorized_by fs_root
     effect process_run authorized_by process_capability
 {
-    let total: u64 = fs_list_count();
-    let init: TickAcc = TickAcc { evaluated: 0, fired: 0, waited: 0, blocked: 0, expired: 0, deduped: 0 };
-    iterate idx up_to 64 carrying acc: TickAcc = init {
+    let bound: fsd.ScanBoundCheck = fsd.fs_scan_bound_check(1024);
+    if bound.ok == false {
+        return TickAcc { evaluated: 0, fired: 0, waited: 0, blocked: 0, expired: 0, deduped: 0, errors: 1 };
+    }
+    let total: u64 = bound.total_entries;
+    let init: TickAcc = TickAcc { evaluated: 0, fired: 0, waited: 0, blocked: 0, expired: 0, deduped: 0, errors: 0 };
+    iterate idx up_to 1024 carrying acc: TickAcc = init {
         next acc = tick_one_def(acc, idx, total, now_ms, dry_run, execute, cond_val, target_exe);
     }
     return acc;
@@ -1090,8 +1160,19 @@ fn cmd_tick(ctx: app.ApplicationContext) -> (result: app.ApplicationExit)
     let cond_val: u64 = resolve_cond_arg(ctx, 3);
     let target_exe: [byte; up_to 1024] = resolve_str_arg(ctx, 4);
 
+    if dry_run == false {
+        let lk: fsd.DurableOpReceipt = fsd.fs_lock_acquire(lock_filename(), lock_owner_tag());
+        if lk.status != 0 {
+            return app.failure([116, 105, 99, 107, 58, 32, 115, 116, 97, 116, 101, 32, 108, 111, 99, 107, 32, 104, 101, 108, 100, 10], 1);
+        }
+    }
+
     let recovered: u64 = select(dry_run, 0, recover_all());
     let acc: TickAcc = run_single_tick(now_ms, dry_run, no_exec == false, cond_val, target_exe);
+
+    if dry_run == false {
+        let _: bool = fsd.fs_lock_release(lock_filename());
+    }
 
     let w0: bw.ByteWriter = bw.open();
     let w1: bw.ByteWriter = bw.append(w0, [123, 34, 110, 111, 119, 95, 109, 115, 34, 58]);
@@ -1112,8 +1193,14 @@ fn cmd_tick(ctx: app.ApplicationContext) -> (result: app.ApplicationExit)
     let w16: bw.ByteWriter = bw.put_u64(w15, acc.expired);
     let w17: bw.ByteWriter = bw.append(w16, [44, 34, 100, 101, 100, 117, 112, 101, 100, 34, 58]);
     let w18: bw.ByteWriter = bw.put_u64(w17, acc.deduped);
-    let w19: bw.ByteWriter = bw.append(w18, [125, 10]);
-    return app.success(bw.finish(w19));
+    let w19: bw.ByteWriter = bw.append(w18, [44, 34, 101, 114, 114, 111, 114, 115, 34, 58]);
+    let w20: bw.ByteWriter = bw.put_u64(w19, acc.errors);
+    let w21: bw.ByteWriter = bw.append(w20, [125, 10]);
+    let out: [byte; up_to 1024] = bw.finish(w21);
+    if acc.errors > 0 {
+        return app.failure(out, 1);
+    }
+    return app.success(out);
 }
 
 fn resolve_cond_arg(ctx: app.ApplicationContext, idx: u64) -> (result: u64) {
@@ -1137,7 +1224,8 @@ fn resolve_str_arg(ctx: app.ApplicationContext, idx: u64) -> (result: [byte; up_
 record RunAcc {
     passes_done: u64,
     total_fired: u64,
-    total_waited: u64
+    total_waited: u64,
+    total_errors: u64
 }
 
 fn run_pass_step(
@@ -1165,7 +1253,8 @@ fn run_pass_step(
     return RunAcc {
         passes_done: acc.passes_done +% 1,
         total_fired: acc.total_fired +% t.fired,
-        total_waited: acc.total_waited +% t.waited
+        total_waited: acc.total_waited +% t.waited,
+        total_errors: acc.total_errors +% t.errors
     };
 }
 
@@ -1194,10 +1283,16 @@ fn cmd_run(ctx: app.ApplicationContext) -> (result: app.ApplicationExit)
     let cond_val: u64 = resolve_cond_arg(ctx, 4);
     let target_exe: [byte; up_to 1024] = resolve_str_arg(ctx, 5);
 
-    let init: RunAcc = RunAcc { passes_done: 0, total_fired: 0, total_waited: 0 };
+    let lk: fsd.DurableOpReceipt = fsd.fs_lock_acquire(lock_filename(), lock_owner_tag());
+    if lk.status != 0 {
+        return app.failure([114, 117, 110, 58, 32, 115, 116, 97, 116, 101, 32, 108, 111, 99, 107, 32, 104, 101, 108, 100, 10], 1);
+    }
+
+    let init: RunAcc = RunAcc { passes_done: 0, total_fired: 0, total_waited: 0, total_errors: 0 };
     iterate p up_to 32 carrying acc: RunAcc = init {
         next acc = run_pass_step(acc, p, max_passes, base_now, safe_step, cond_val, target_exe);
     }
+    let _: bool = fsd.fs_lock_release(lock_filename());
     let w0: bw.ByteWriter = bw.open();
     let w1: bw.ByteWriter = bw.append(w0, [123, 34, 112, 97, 115, 115, 101, 115, 34, 58]);
     let w2: bw.ByteWriter = bw.put_u64(w1, acc.passes_done);
@@ -1205,8 +1300,14 @@ fn cmd_run(ctx: app.ApplicationContext) -> (result: app.ApplicationExit)
     let w4: bw.ByteWriter = bw.put_u64(w3, acc.total_fired);
     let w5: bw.ByteWriter = bw.append(w4, [44, 34, 116, 111, 116, 97, 108, 95, 119, 97, 105, 116, 101, 100, 34, 58]);
     let w6: bw.ByteWriter = bw.put_u64(w5, acc.total_waited);
-    let w7: bw.ByteWriter = bw.append(w6, [125, 10]);
-    return app.success(bw.finish(w7));
+    let w7: bw.ByteWriter = bw.append(w6, [44, 34, 101, 114, 114, 111, 114, 115, 34, 58]);
+    let w8: bw.ByteWriter = bw.put_u64(w7, acc.total_errors);
+    let w9: bw.ByteWriter = bw.append(w8, [125, 10]);
+    let out: [byte; up_to 1024] = bw.finish(w9);
+    if acc.total_errors > 0 {
+        return app.failure(out, 1);
+    }
+    return app.success(out);
 }
 
 fn main(ctx: app.ApplicationContext) -> (result: app.ApplicationExit)

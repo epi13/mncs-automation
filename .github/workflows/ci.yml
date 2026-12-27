@@ -33,7 +33,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: epi13/mncs-platform
-          ref: 88eb5e0a4eff993bc3155d1f0c5c8b3521c85a91
+          ref: 92401e3c25bda721c4015abd121179505e04cded
           path: mncs-platform
 
       - name: Checkout mncs-test
