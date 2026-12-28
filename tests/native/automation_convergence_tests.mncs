@@ -150,3 +150,15 @@ test projection_plan_non_git_branch_and_unknown_branch() -> (result: TestResult)
         && unk.gate == 1 && unk.gate_reason == 4 && unk.execute == false;
     return from_assertion(equals_bool(true, ok, 6010));
 }
+
+test coherence_route_batch_preserves_order_and_unknowns() -> (result: TestResult) {
+    let rows: [[u64; 8]; up_to 16] = [
+        [1, 1, 32, 32, 1, 0, 0, 0],
+        [1, 1, 4, 32, 1, 0, 0, 0],
+        [0, 1, 4, 0, 1, 0, 0, 0],
+        [1, 0, 4, 0, 1, 0, 0, 0]
+    ];
+    let out: [u64; up_to 16] = coh.route_batch(rows);
+    return from_assertion(equals_bool(true, out.len == 4 && out[0] == 1
+        && out[1] == 0 && out[2] == 3 && out[3] == 2, 6011));
+}

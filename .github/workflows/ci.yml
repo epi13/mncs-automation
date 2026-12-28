@@ -59,7 +59,7 @@ jobs:
         working-directory: mncs-language
         run: cargo build --release -p mncs-cli
 
-      - name: Run all 7 native MNCS test suites (83 tests)
+      - name: Run all 7 native MNCS test suites (84 tests)
         run: |
           set -euo pipefail
           MNCS="$PWD/mncs-language/target/release/mncs"
@@ -83,6 +83,18 @@ jobs:
               --step-budget 16000000 \
               --format json | python3 -c "import sys,json; d=json.load(sys.stdin); print(d['verdict'], d['summary']); assert d['verdict']=='PASS' and d['summary']['failed']==0 and d['summary']['passed']>0"
           done
+
+      - name: Exercise the declared coherence routing entry point
+        working-directory: mncs-automation
+        run: |
+          set -euo pipefail
+          spec=$(jq -ce '.contracts.provides[] | select(.contract=="coherence-routing") | .invocation' .mncs/project.json)
+          jq -e '.kind=="binary" and .name=="mncs-gen10"' <<< "$spec"
+          mapfile -t argv < <(jq -r '.fixed_argv[]' <<< "$spec")
+          rows='[[1,1,32,32,1,0,0,0],[1,1,4,32,1,0,0,0],[0,1,4,0,1,0,0,0],[1,0,4,0,1,0,0,0]]'
+          args=$(jq -c '[{sequence:{values:map({sequence:{values:map({integer:{value:.}})}})}}]' <<< "$rows")
+          ../mncs-language/target/release/mncs "${argv[@]}" --args-json "$args" |
+            jq -e '.status=="returned" and [.call.returned[0].sequence.values[].integer.value]==[1,0,3,2]'
 
       - name: Verify empty selection fails closed
         run: |
@@ -109,6 +121,19 @@ jobs:
 
           # 1. Reconcile app (plan + adopt + revisit)
           PLAN_REQ='{"projection":"mncs-doc:rfc-index","canonical_gen":5,"observed_gen":4,"inputs_changed":0,"verdict":1,"require_verified":1,"repo":0,"branch":3,"claim":0,"target":0,"region":3,"output":0,"splice_ok":0,"defer_count":0,"defer_bound":0,"unpublished":0,"threshold":0,"oldest_unpublished_ms":0,"now_ms":9000,"max_latency_ms":0}'
+          # Replay the same request through the registered file transport.
+          (
+            cd "$AUTO"
+            ln -s "$MNCS" "$RUNNER_TEMP/mncs-gen10"
+            export PATH="$RUNNER_TEMP:$PATH"
+            spec=$(jq -ce '.contracts.provides[] | select(.contract=="automation-reconciliation") | .invocation' .mncs/project.json)
+            mapfile -t argv < <(jq -r '.fixed_argv[]' <<< "$spec")
+            printf '%s' "$PLAN_REQ" > "$RUNNER_TEMP/plan.json"
+            python3 "$(jq -r .path <<< "$spec")" "${argv[@]}" --request "$RUNNER_TEMP/plan.json" |
+              jq -e --arg compiler "$(sha256sum "$MNCS" | cut -d' ' -f1)" '
+                .schema_version=="mncs.reconcile-plan/1" and .execute and .gate==0
+                and .compiler_sha256==$compiler and (.artifact_sha256|length)==64'
+          )
           echo "$PLAN_REQ" | "$MNCS" run-app "$AUTO/apps/mncs-automation-reconcile.json" \
             --library "$AUTO/native" --library "$STDLIB" --library "$TEST_NATIVE" \
             --step-budget 4000000 -- plan | python3 -c "import sys,json; d=json.load(sys.stdin); assert d['execute'] is True and d['gate_name']=='proceed'"

@@ -154,13 +154,9 @@
           "kind": "python",
           "path": "tools/reconcile.py",
           "fixed_argv": [
-            "plan"
-          ],
-          "toolchain": {
-            "repository": "mncs-language",
-            "path": "target/release/mncs"
-          },
-          "toolchain_env": "MNCS_BIN"
+            "plan",
+            "--installed-gen10"
+          ]
         }
       },
       {
@@ -235,7 +231,21 @@
           "native/mncs/automation/revisit.mncs",
           "tests/test_coherence.py",
           "docs/INCREMENTAL_COHERENCE.md"
-        ]
+        ],
+        "invocation": {
+          "kind": "binary",
+          "name": "mncs-gen10",
+          "fixed_argv": [
+            "call",
+            "native/mncs/automation/coherence.mncs",
+            "--module",
+            "mncs.automation.coherence.v1",
+            "--function",
+            "route_batch",
+            "--library",
+            "native"
+          ]
+        }
       },
       {
         "contract": "coherence-artifact-reconcile",

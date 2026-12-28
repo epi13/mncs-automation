@@ -26,3 +26,20 @@ Use `MNCS_CACHE_DIR` to override the cache location. When it is unset, the
 bridge uses `MNCS_PROVIDER_CACHE` if Environment supplied one before falling
 back to the user cache. These are fixture/provider addresses, not equivalence
 identities.
+
+## Environment invocation
+
+The read-only `coherence-routing/1` declaration binds the installed
+`mncs-gen10` CLI to `route_batch` in this checkout. Supply `--args-json`
+with one typed sequence of rows. Each row contains eight unsigned integers
+in the order current, chain known, interests, changes, scope matches, wait,
+event and due. Require a returned call and one result per input in order.
+The codes 0, 1, 2 and 3 mean current, affected, bounded reconciliation
+and bootstrap. The invocation neither authorizes a repair nor updates a cache
+of operational decisions.
+
+The separate `automation-reconciliation/1` plan transport consumes
+`--request PATH`. Its fixed `--installed-gen10` mode uses only the installed
+`mncs-gen10` command and reports its SHA-256 alongside the compiled artifact
+identity. An absent command fails closed even if a sibling build or `MNCS_BIN`
+exists. The planner still evaluates the owner’s `plan_tick` natively.

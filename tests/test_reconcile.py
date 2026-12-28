@@ -335,6 +335,25 @@ class NativeProjectionPlanTests(unittest.TestCase):
         self.assertTrue(envelope["execute"])
         self.assertEqual(envelope["gate_name"], "proceed")
 
+    def test_installed_planner_cannot_fall_back_to_an_unselected_compiler(self) -> None:
+        spec = next(item["invocation"] for item in json.loads(
+            (REPO / ".mncs/project.json").read_text())["contracts"]["provides"]
+            if item["contract"] == "automation-reconciliation")
+        with tempfile.TemporaryDirectory() as folder:
+            request = Path(folder) / "request.json"
+            request.write_text("{}")
+            argv = [sys.executable, str(REPO / spec["path"]), *spec["fixed_argv"],
+                    "--request", str(request)]
+            env = dict(os.environ, PATH=folder, MNCS_BIN=sys.executable)
+            missing = subprocess.run(argv, env=env, capture_output=True, text=True)
+            self.assertEqual(missing.returncode, 2)
+            self.assertIn("installed mncs-gen10 unavailable", missing.stderr)
+            self.assertFalse(missing.stdout)
+            conflict = subprocess.run(argv + ["--mncs", sys.executable], env=env,
+                                      capture_output=True, text=True)
+            self.assertEqual(conflict.returncode, 2)
+            self.assertIn("not allowed with argument", conflict.stderr)
+
     @need_mncs
     def test_reconcile_cli_rejects_bad_request(self) -> None:
         with tempfile.NamedTemporaryFile("w", suffix=".json",

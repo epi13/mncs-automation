@@ -80,15 +80,11 @@
       ],
       "invocation": {
         "fixed_argv": [
-          "plan"
+          "plan",
+          "--installed-gen10"
         ],
         "kind": "python",
-        "path": "tools/reconcile.py",
-        "toolchain": {
-          "path": "target/release/mncs",
-          "repository": "mncs-language"
-        },
-        "toolchain_env": "MNCS_BIN"
+        "path": "tools/reconcile.py"
       },
       "kind": "native-reconcile-decision",
       "stability": "experimental",
@@ -164,6 +160,20 @@
         "tests/test_coherence.py",
         "docs/INCREMENTAL_COHERENCE.md"
       ],
+      "invocation": {
+        "fixed_argv": [
+          "call",
+          "native/mncs/automation/coherence.mncs",
+          "--module",
+          "mncs.automation.coherence.v1",
+          "--function",
+          "route_batch",
+          "--library",
+          "native"
+        ],
+        "kind": "binary",
+        "name": "mncs-gen10"
+      },
       "kind": "native-affected-pass-decision",
       "stability": "experimental",
       "version": "1"
@@ -253,7 +263,7 @@
   "purpose": "mncs-automation owns persistent automation semantics (definitions, schedules, watches, occurrences, invocation intent); execution, planning, actions, events, telemetry, verdicts, and provenance stay with their owning subsystems.",
   "repository": "mncs-automation",
   "schema_version": "mncs.project-view/1",
-  "source_identity": "sha256:273823899b3bfc65762ae40cb75d2744cf977c111581e47e9fa1fd8173390ded",
+  "source_identity": "sha256:82e9f21d2c7443ba01df9b946f61028cfeb884c0d465b146134539d957cc6de2",
   "structure": {
     "layout": "mncs.repository-layout/1",
     "surfaces": [

@@ -25,6 +25,8 @@ Each request may carry optional "projection" through to the envelope.
 from __future__ import annotations
 
 import argparse
+import hashlib
+import shutil
 import json
 import os
 import sys
@@ -43,13 +45,11 @@ FIELDS = ("canonical_gen", "observed_gen", "inputs_changed", "verdict",
 
 
 def find_mncs(explicit: str | None = None) -> str | None:
-    from shutil import which
-
     for candidate in (
         explicit,
         os.environ.get("MNCS_BIN"),
         os.environ.get("MNCS_BINARY"),
-        which("mncs"),
+        shutil.which("mncs"),
         str(REPO.parent / "mncs-language" / "target" / "release" / "mncs"),
         str(REPO.parent / "mncs-language" / "target" / "debug" / "mncs"),
     ):
@@ -82,6 +82,7 @@ def plan(request: dict, mncs: str, timeout_s: int) -> dict:
                               timeout_s=timeout_s, **fields)
     envelope = {
         "schema_version": codes.PLAN_SCHEMA,
+        "artifact_sha256": result["artifact_sha256"],
         "projection": request.get("projection"),
         "gate": result["gate"],
         "gate_name": codes.GATE_NAMES.get(result["gate"], "unknown"),
@@ -146,18 +147,34 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("verb", choices=("plan", "adopt", "revisit"))
     parser.add_argument("--request", type=Path, required=True)
-    parser.add_argument("--mncs", type=str, default=None)
+    compiler = parser.add_mutually_exclusive_group()
+    compiler.add_argument("--mncs", type=str, default=None)
+    compiler.add_argument("--installed-gen10", action="store_true",
+                          help="require the installed mncs-gen10 command")
     parser.add_argument("--timeout", type=int, default=120)
     args = parser.parse_args(argv)
     try:
         request = json.loads(args.request.read_text(encoding="utf-8"))
         if not isinstance(request, dict):
             raise ValueError(f"{args.verb} request must be a JSON object")
-        binary = find_mncs(args.mncs)
+        if args.installed_gen10:
+            if args.verb != "plan":
+                raise ValueError("--installed-gen10 requires plan")
+            binary = shutil.which("mncs-gen10")
+            if not binary:
+                raise ValueError("installed mncs-gen10 unavailable")
+            binary = str(Path(binary).resolve(strict=True))
+            with open(binary, "rb") as source:
+                compiler_digest = hashlib.file_digest(source, "sha256").hexdigest()
+        else:
+            binary = find_mncs(args.mncs)
         if binary is None:
             raise ValueError("mncs compiler binary unavailable")
         if args.verb == "plan":
-            print(json.dumps(plan(request, binary, args.timeout)))
+            result = plan(request, binary, args.timeout)
+            if args.installed_gen10:
+                result["compiler_sha256"] = compiler_digest
+            print(json.dumps(result))
         elif args.verb == "adopt":
             print(json.dumps(adopt(request, binary, args.timeout)))
         else:

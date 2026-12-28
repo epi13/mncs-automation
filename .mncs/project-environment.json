@@ -1,0 +1,16 @@
+{
+  "name": "mncs-automation-project-development",
+  "working_checkout": "current",
+  "intent": {
+    "goal": "Maintain and verify Automation providers in the selected checkout.",
+    "repositories": ["mncs-automation"],
+    "forbidden_actions": ["delete"]
+  },
+  "workspace_scope": {
+    "repositories": ["mncs-automation"]
+  },
+  "verification": {"enabled": false},
+  "actions": {"enabled": false},
+  "diagnostics": {"enabled": false},
+  "family": {"enabled": false}
+}

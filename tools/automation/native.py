@@ -294,6 +294,11 @@ def plan_tick(*, mncs: str, libraries: list[str] | None = None,
         raise NativeError(f"native plan failed: "
                           f"{document.get('error', document)}")
     plan = decode_record(document["call"]["returned"])
+    artifact = document["call"].get("artifact_sha256")
+    if (not isinstance(artifact, str) or len(artifact) != 64
+            or any(c not in "0123456789abcdef" for c in artifact)):
+        raise NativeError("native plan missing valid artifact digest")
+    plan["artifact_sha256"] = artifact
     for key in ("gate", "gate_reason", "action", "reason", "new_canonical",
                 "new_observed", "publish", "publish_reason", "wakeup_ms",
                 "execute"):

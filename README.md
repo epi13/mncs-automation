@@ -44,7 +44,7 @@ boundaries: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md). Known gaps:
 - `native/mncs/automation/` — `time`, `schedule`, `trigger`,
   `evaluation`, `reconcile`, `projection`, `revisit`, `coherence`,
   `provider`, `json_codec`, and `model` semantics (73 embedded native tests
-  plus 10 convergence tests in `tests/native/automation_convergence_tests.mncs`).
+  plus 11 convergence tests in `tests/native/automation_convergence_tests.mncs`).
 - `apps/` and `programs/` — Gen-10 native MNCS applications
   (`mncs-automation.json`, `mncs-automation-reconcile.json`,
   `mncs-automation-coherence.json`, `mncs-automation-resource.json`) with
