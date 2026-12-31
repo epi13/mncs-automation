@@ -46,7 +46,6 @@ from .codes import (
     SCHED_DAILY_UTC,
     SCHED_INTERVAL,
     SCHED_PINNED,
-    TRIG_WATCH,
 )
 from .model import automation_id, fresh_state, occurrence_id
 
@@ -285,16 +284,6 @@ def _blocked(paths: dict[str, Path], definition: dict[str, Any],
     return summary
 
 
-def _native_args(*, kind: int, p1: int, p2: int, trig: int, edge: int,
-                 prev_cond: int, cond: int, prev_seq: int, last_at: int,
-                 now: int, misfire: int, bound: int,
-                 first: int = 0) -> dict[str, int]:
-    return {"sched_kind": kind, "p1": p1, "p2": p2, "trig_kind": trig,
-            "edge": edge, "prev_cond": prev_cond, "cond": cond,
-            "prev_seq": prev_seq, "last_at_ms": last_at, "now_ms": now,
-            "misfire": misfire, "bound": bound, "first": first}
-
-
 def _tick_schedule(*, paths: dict[str, Path], definition: dict[str, Any],
                    state: dict[str, Any], state_path: Path, mncs: str,
                    now_ms: int, dry_run: bool, execute: bool,
@@ -395,14 +384,9 @@ def _tick_watch(*, paths: dict[str, Path], definition: dict[str, Any],
             summary["condition_observation"] = observation
         decision = native.evaluate_tick(
             mncs=mncs, libraries=libraries,
-            **_native_args(kind=SCHED_PINNED, p1=0, p2=0, trig=TRIG_WATCH,
-                           edge=edge,
-                           prev_cond=int(state.get("last_condition", 0)),
-                           cond=cond, prev_seq=int(
-                               state.get("prev_seq", 0)),
-                           last_at=int(state.get("last_at_ms", 0)),
-                           now=now_ms, misfire=MISFIRE_CODES["fire-now"],
-                           bound=0))
+            cadence_ms=watch["cadence_ms"], edge=edge, cond=cond,
+            prev_cond=int(state.get("last_condition", 0)),
+            prev_seq=int(state.get("prev_seq", 0)), now_ms=now_ms)
     except native.NativeError as error:
         state["eval_errors"] = int(state.get("eval_errors", 0)) + 1
         if not dry_run:
@@ -414,7 +398,7 @@ def _tick_watch(*, paths: dict[str, Path], definition: dict[str, Any],
     reason_name = REASON_NAMES.get(int(decision["reason"]), "unknown")
     summary["reason"] = int(decision["reason"])
     summary["reason_name"] = reason_name
-    summary["wakeup_ms"] = now_ms + int(watch["cadence_ms"])
+    summary["wakeup_ms"] = int(decision["wakeup_ms"])
     if dry_run:
         summary["decision"] = "would-fire" if decision["fire"] else "wait"
         return summary
@@ -422,7 +406,7 @@ def _tick_watch(*, paths: dict[str, Path], definition: dict[str, Any],
     state["last_condition"] = cond
     if observation is not None:
         state["last_observed"] = observation
-    state["wakeup_ms"] = now_ms + int(watch["cadence_ms"])
+    state["wakeup_ms"] = int(decision["wakeup_ms"])
     state["eval_errors"] = 0
     if not decision["fire"]:
         store.write_json(state_path, state)

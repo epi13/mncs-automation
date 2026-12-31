@@ -468,3 +468,21 @@ test daily_clock_and_rollover() -> (result: TestResult) {
     let midnight: TickDecision = evaluate_schedule(2, 0, 0, 0, 0, 86399999, 0, 3, 0);
     return from_assertion(equals_bool(true, !late.fire && late.wakeup_ms == 86340000 && !midnight.fire && midnight.wakeup_ms == 86400000, 5391));
 }
+
+// A legal cadence and timestamp can sum beyond signed i64. Carry that
+// deadline separately for JSON consumers without changing TickDecision.
+record WatchEvaluation { tick: TickDecision, deadline_ms: i64, wide_ms: u64 }
+
+fn evaluate_watch(edge: u64, prev_cond: u64, cond: u64, prev_seq: u64, now_ms: i64, cadence_ms: i64) -> (result: WatchEvaluation) {
+    let tick: TickDecision = evaluate_tick(0, 0, 0, 1, edge, prev_cond, cond, prev_seq, 0, now_ms, 0, 0, 0);
+    if now_ms > 9223372036854775807 - cadence_ms {
+        return WatchEvaluation { tick: tick, deadline_ms: 0, wide_ms: (now_ms as u64) +% (cadence_ms as u64) };
+    }
+    return WatchEvaluation { tick: tick, deadline_ms: now_ms + cadence_ms, wide_ms: 0 };
+}
+
+test watch_cadence_on_wait_and_fire() -> (result: TestResult) {
+    let wait: WatchEvaluation = evaluate_watch(0, 0, 2, 3, 2000, 1000);
+    let fire: WatchEvaluation = evaluate_watch(0, 0, 1, 3, 5000, 60000);
+    return from_assertion(equals_bool(true, !wait.tick.fire && wait.deadline_ms == 3000 && fire.tick.fire && fire.tick.seq == 4 && fire.deadline_ms == 65000, 5392));
+}

@@ -618,6 +618,13 @@ class WatchTests(EngineCase):
         return base
 
     @need_mncs
+    def test_watch_wakeup_preserves_large_deadlines(self) -> None:
+        decision = native.evaluate_tick(
+            mncs=MNCS, edge=0, prev_cond=0, cond=2, prev_seq=1,
+            now_ms=1000, cadence_ms=2**63 - 1)
+        self.assertEqual(decision["wakeup_ms"], 2**63 + 999)
+
+    @need_mncs
     def test_watch_decision_failure_preserves_baseline(self) -> None:
         watched = self.tmp / "sample"
         watched.write_bytes(b"a")

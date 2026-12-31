@@ -196,7 +196,12 @@ def evaluate_tick(*, mncs: str, schedule_fields: bool = False, libraries: list[s
     order = ("sched_kind", "p1", "p2", "trig_kind", "edge", "prev_cond",
              "cond", "prev_seq", "last_at_ms", "now_ms", "misfire", "bound",
              "first")
-    if schedule_fields:
+    function = "evaluate_tick"
+    if "cadence_ms" in fields:
+        function = "evaluate_watch"
+        order = ("edge", "prev_cond", "cond", "prev_seq", "now_ms", "cadence_ms")
+    elif schedule_fields:
+        function = "evaluate_schedule"
         order = ("sched_kind", "p1", "p2", "prev_seq", "last_at_ms", "now_ms",
                  "misfire", "bound", "evaluated")
     args = [{"integer": {"value": int(fields[name])}} for name in order]
@@ -204,7 +209,7 @@ def evaluate_tick(*, mncs: str, schedule_fields: bool = False, libraries: list[s
         mncs=mncs,
         program=str(NATIVE_DIR / "mncs" / "automation" / "evaluation.mncs"),
         module="mncs.automation.evaluation.v1",
-        function="evaluate_schedule" if schedule_fields else "evaluate_tick",
+        function=function,
         args=args,
         libraries=default_libraries((libraries or []) + [str(NATIVE_DIR)]),
         timeout_s=timeout_s,
@@ -213,6 +218,13 @@ def evaluate_tick(*, mncs: str, schedule_fields: bool = False, libraries: list[s
         raise NativeError(f"native evaluation failed: "
                           f"{document.get('error', document) }")
     decision = decode_record(document["call"]["returned"])
+    if function == "evaluate_watch":
+        try:
+            watch = decision
+            decision = watch["tick"]
+            decision["wakeup_ms"] = watch["wide_ms"] or watch["deadline_ms"]
+        except (KeyError, TypeError) as error:
+            raise NativeError("invalid watch evaluation") from error
     for key in ("fire", "seq", "at_ms", "wakeup_ms", "reason",
                 "missed_from", "missed_to", "new_prev"):
         if key not in decision:
