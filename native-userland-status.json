@@ -41,6 +41,7 @@
     "native/mncs/automation/time.mncs",
     "native/mncs/automation/schedule.mncs",
     "native/mncs/automation/trigger.mncs",
+    "native/mncs/automation/watch.mncs",
     "native/mncs/automation/evaluation.mncs",
     "native/mncs/automation/reconcile.mncs",
     "native/mncs/automation/projection.mncs",
@@ -87,7 +88,7 @@
     },
     {
       "path": "tools/automation/conditions.py",
-      "reason": "Host condition adapters (4 MiB monitor snapshot read, path-changed, test-verdict)",
+      "reason": "Host reads monitor snapshots, hashes files and runs tests. Native watch and evaluation modules classify observations.",
       "pressure_ids": ["AUTO-LP3", "AUTO-LP5"]
     },
     {

@@ -52,15 +52,16 @@ def evaluate_test_verdict(*, mncs: str, program: str,
                 "failed": summary.get("failed"),
                 "run_identity": (result.get("execution") or {}).get(
                     "run_identity")}
-    if classification == "passed":
-        return COND_TRUE, evidence
-    if classification in ("test_failure", "failed"):
-        return COND_FALSE, evidence
-    return COND_UNKNOWN, {**evidence,
-                          "note": f"runner reported {classification}"}
+    label = (classification if isinstance(classification, str)
+             and classification.isascii() and len(classification) <= 32 else "")
+    args = [{"sequence": {"values": [{"byte": {"value": b}} for b in label.encode()]}}]
+    condition = native.watch_condition(mncs, "test_verdict", args)
+    if condition == COND_UNKNOWN:
+        evidence["note"] = f"runner reported {classification}"
+    return condition, evidence
 
 
-def evaluate_path_changed(*, path: str, last_observed: dict[str, Any] | None,
+def evaluate_path_changed(*, mncs: str, path: str, last_observed: dict[str, Any] | None,
                           allowed_roots: list[str]) -> tuple[int, dict[str, Any] | None]:
     """Return (cond, observation). Observation is None when unreadable."""
     candidate = Path(path)
@@ -78,13 +79,9 @@ def evaluate_path_changed(*, path: str, last_observed: dict[str, Any] | None,
         observation["path"] = str(resolved)
     except OSError:
         return COND_UNKNOWN, None
-    if last_observed is None:
-        # First observation establishes the baseline; a watch fires on
-        # *change*, so bootstrapping the baseline is not a firing.
-        return COND_FALSE, observation
-    if observation["sha256"] != last_observed.get("sha256"):
-        return COND_TRUE, observation
-    return COND_FALSE, observation
+    same = observation["sha256"] == (last_observed or {}).get("sha256")
+    args = [{"boolean": {"value": v}} for v in (last_observed is not None, same)]
+    return native.watch_condition(mncs, "path_changed", args), observation
 
 
 def evaluate_resource_headroom(

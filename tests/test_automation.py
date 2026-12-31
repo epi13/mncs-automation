@@ -618,6 +618,20 @@ class WatchTests(EngineCase):
         return base
 
     @need_mncs
+    def test_watch_decision_failure_preserves_baseline(self) -> None:
+        watched = self.tmp / "sample"
+        watched.write_bytes(b"a")
+        aid = self.define(self._watch_def("retry-watch", str(watched)))
+        self.assertEqual(self.tick(1_000)["evaluated"][0]["decision"], "wait")
+        watched.write_bytes(b"b")
+        with patch.object(native, "watch_condition", side_effect=native.NativeError("unavailable")):
+            result = self.tick(2_000)["evaluated"][0]
+        self.assertEqual(result["decision"], "error")
+        self.assertEqual(self.occurrences(aid), [])
+        self.assertEqual(self.tick(3_000)["evaluated"][0]["decision"], "fired")
+        self.assertEqual(len(self.occurrences(aid)), 1)
+
+    @need_mncs
     def test_rising_edge_fires_once_per_change(self) -> None:
         watched = self.tmp / "watched.txt"
         watched.write_text("v1", encoding="utf-8")

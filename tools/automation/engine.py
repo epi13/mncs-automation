@@ -401,12 +401,12 @@ def _tick_watch(*, paths: dict[str, Path], definition: dict[str, Any],
     aid = automation_id(definition["name"])
     watch = definition["trigger"]["watch"]
     edge = EDGE_RISING if watch["edge"] == "rising" else EDGE_WHILE_TRUE
-    cond, observation = _evaluate_condition(
-        definition, state, mncs, libraries, now_ms=now_ms)
-    summary["condition"] = cond
-    if observation is not None:
-        summary["condition_observation"] = observation
     try:
+        cond, observation = _evaluate_condition(
+            definition, state, mncs, libraries, now_ms=now_ms)
+        summary["condition"] = cond
+        if observation is not None:
+            summary["condition_observation"] = observation
         decision = native.evaluate_tick(
             mncs=mncs, libraries=libraries,
             **_native_args(kind=SCHED_PINNED, p1=0, p2=0, trig=TRIG_WATCH,
@@ -470,7 +470,7 @@ def _evaluate_condition(definition: dict[str, Any], state: dict[str, Any],
         return value, {"kind": "test-verdict", **evidence}
     if condition["kind"] == "path-changed":
         value, observation = conditions.evaluate_path_changed(
-            path=condition["path"],
+            mncs=mncs, path=condition["path"],
             last_observed=state.get("last_observed"),
             allowed_roots=[])
         if observation is None:

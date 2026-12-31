@@ -20,6 +20,7 @@ use mncs.automation.reconcile.v1 as recon;
 use mncs.automation.projection.v1 as proj;
 use mncs.automation.json_codec.v1 as jc;
 use mncs.automation.model.v1 as mdl;
+use mncs.automation.watch.v1 as watch;
 
 // 1. Revisit wake matrix (`automation-revisit/1`)
 test revisit_matrix_wakes_only_on_resolving_events() -> (result: TestResult) {
@@ -161,4 +162,16 @@ test coherence_route_batch_preserves_order_and_unknowns() -> (result: TestResult
     let out: [u64; up_to 16] = coh.route_batch(rows);
     return from_assertion(equals_bool(true, out.len == 4 && out[0] == 1
         && out[1] == 0 && out[2] == 3 && out[3] == 2, 6011));
+}
+
+test watch_observations_require_exact_classifications_and_a_baseline() -> (result: TestResult) {
+    let ok: bool = watch.path_changed(false, false) == 0
+        && watch.path_changed(true, true) == 0
+        && watch.path_changed(true, false) == 1
+        && watch.test_verdict([112,97,115,115,101,100]) == 1
+        && watch.test_verdict([102,97,105,108,101,100]) == 0
+        && watch.test_verdict([116,101,115,116,95,102,97,105,108,117,114,101]) == 0
+        && watch.test_verdict([112,97,115,115,101,100,33]) == 2
+        && watch.test_verdict([]) == 2;
+    return from_assertion(equals_bool(true, ok, 6012));
 }

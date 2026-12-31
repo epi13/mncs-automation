@@ -177,6 +177,19 @@ def run_test_suite(*, mncs: str, program: str,
                           f"{completed.stderr.strip()[:400]}")
 
 
+def watch_condition(mncs: str, function: str, args: list[dict[str, Any]]) -> int:
+    document = call_function(
+        mncs=mncs, program=str(NATIVE_DIR / "mncs/automation/watch.mncs"),
+        module="mncs.automation.watch.v1", function=function, args=args)
+    try:
+        value = document["call"]["returned"][0]["integer"]["value"]
+    except (KeyError, IndexError, TypeError) as error:
+        raise NativeError("missing watch decision") from error
+    if document.get("status") != "returned" or type(value) is not int or value not in (0, 1, 2):
+        raise NativeError("invalid watch decision")
+    return value
+
+
 def evaluate_tick(*, mncs: str, libraries: list[str] | None = None,
                   timeout_s: int = 60, **fields: Any) -> dict[str, Any]:
     """Call native `evaluate_tick`; return the decoded TickDecision."""

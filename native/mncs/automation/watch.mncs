@@ -1,0 +1,27 @@
+mncs 0.19;
+module mncs.automation.watch.v1;
+
+// Tri-state wire codes match trigger.cond_code. A first readable sample
+// establishes the baseline without reporting a change.
+fn path_changed(has_baseline: bool, same_digest: bool) -> (condition: u64) {
+    return select(has_baseline && !same_digest, 1, 0);
+}
+
+fn equal(name: [byte; up_to 32], expected: [byte; up_to 32]) -> (result: bool) {
+    if name.len != expected.len { return false; }
+    iterate i over name carrying same: bool = true {
+        next same = same && name[i] == expected[i];
+    }
+    return same;
+}
+
+// Match exact runner classifications. Infrastructure failures and unfamiliar
+// labels remain unknown so recovery cannot manufacture a rising edge.
+fn test_verdict(name: [byte; up_to 32]) -> (condition: u64) {
+    // passed
+    if equal(name, [112,97,115,115,101,100]) { return 1; }
+    // failed or test_failure
+    if equal(name, [102,97,105,108,101,100])
+        || equal(name, [116,101,115,116,95,102,97,105,108,117,114,101]) { return 0; }
+    return 2;
+}
