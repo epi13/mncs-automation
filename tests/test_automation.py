@@ -1185,9 +1185,12 @@ class TimezoneTests(EngineCase):
         self.assertEqual(report["evaluated"][0]["decision"], "fired")
         occurrence = self.occurrences(aid)[-1]
         self.assertEqual(occurrence["scheduled_at_ms"], 1_780_318_800_000)
+        self.assertEqual(report["evaluated"][0]["lifecycle"], "active")
+        next_day = self.tick(before + 86_400_000 + 120_000)
+        self.assertEqual(next_day["evaluated"][0]["decision"], "fired")
         serials = [record["seq"] for record in self.occurrences(aid)
                    if record["decision"] == "fired"]
-        self.assertEqual(serials, sorted(serials))
+        self.assertEqual(serials, [occurrence["seq"], occurrence["seq"] + 1])
 
     @need_mncs
     def test_daily_utc_uses_minute_of_day(self) -> None:

@@ -201,7 +201,7 @@ def evaluate_tick(*, mncs: str, schedule_fields: bool = False, libraries: list[s
         function = "evaluate_watch"
         order = ("edge", "prev_cond", "cond", "prev_seq", "now_ms", "cadence_ms")
     elif schedule_fields:
-        function = "evaluate_schedule"
+        function = "evaluate_definition"
         order = ("sched_kind", "p1", "p2", "prev_seq", "last_at_ms", "now_ms",
                  "misfire", "bound", "evaluated")
     args = [{"integer": {"value": int(fields[name])}} for name in order]
@@ -218,6 +218,11 @@ def evaluate_tick(*, mncs: str, schedule_fields: bool = False, libraries: list[s
         raise NativeError(f"native evaluation failed: "
                           f"{document.get('error', document) }")
     decision = decode_record(document["call"]["returned"])
+    if function == "evaluate_definition":
+        if (not isinstance(decision.get("tick"), dict)
+                or not isinstance(decision.get("completes"), bool)):
+            raise NativeError("invalid schedule evaluation")
+        decision = {**decision["tick"], "completes": decision["completes"]}
     if function == "evaluate_watch":
         try:
             watch = decision

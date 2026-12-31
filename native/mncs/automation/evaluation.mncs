@@ -486,3 +486,26 @@ test watch_cadence_on_wait_and_fire() -> (result: TestResult) {
     let fire: WatchEvaluation = evaluate_watch(0, 0, 1, 3, 5000, 60000);
     return from_assertion(equals_bool(true, !wait.tick.fire && wait.deadline_ms == 3000 && fire.tick.fire && fire.tick.seq == 4 && fire.deadline_ms == 65000, 5392));
 }
+
+// Keep the definition kind until after timezone resolution. Both a one-shot
+// and a local day evaluate as a pin, but only a one-shot completes on fire.
+record ScheduleEvaluation { tick: TickDecision, completes: bool }
+
+fn evaluate_definition(sched_kind: u64, p1: i64, p2: i64, prev_seq: u64, last_at_ms: i64, now_ms: i64, misfire: u64, bound: u64, evaluated: u64) -> (result: ScheduleEvaluation) {
+    let pinned: u64 = sched_kind_code(SchedKind.Pinned);
+    if sched_kind == sched_kind_code(SchedKind.DailyLocal) {
+        // The timezone bridge returns days since epoch. Sequence zero is reserved.
+        let local: TickDecision = evaluate_schedule(pinned, p1, p2 + 1, prev_seq, last_at_ms, now_ms, misfire, bound, evaluated);
+        return ScheduleEvaluation { tick: local, completes: false };
+    }
+    let tick: TickDecision = evaluate_schedule(sched_kind, p1, p2, prev_seq, last_at_ms, now_ms, misfire, bound, evaluated);
+    return ScheduleEvaluation { tick: tick, completes: tick.fire && sched_kind == pinned };
+}
+
+test only_one_shot_completes_on_fire() -> (result: TestResult) {
+    let wait: ScheduleEvaluation = evaluate_definition(0, 1000, 1, 0, 0, 999, 0, 3, 0);
+    let once: ScheduleEvaluation = evaluate_definition(0, 1000, 1, 0, 0, 1000, 0, 3, 0);
+    let day: ScheduleEvaluation = evaluate_definition(3, 1000, 0, 0, 0, 1000, 0, 3, 0);
+    let replay: ScheduleEvaluation = evaluate_definition(3, 1000, 0, 1, 1000, 1000, 0, 3, 1);
+    return from_assertion(equals_bool(true, !wait.completes && once.completes && day.tick.fire && day.tick.seq == 1 && !day.completes && !replay.tick.fire, 5393));
+}

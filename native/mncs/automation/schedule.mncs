@@ -15,8 +15,8 @@ mncs 0.17;
 //   2 DailyUtc   fire daily at minute-of-day `p1` (UTC); seq counts days.
 //   3 DailyLocal wall-clock recurrence in a named timezone. The language
 //                has no timezone database, so native evaluation always
-//                reports no occurrence; the host bridge resolves these to
-//                Pinned descriptors with local-date sequence numbers.
+//                reports no occurrence here. evaluate_definition converts
+//                the host-resolved UTC instant and local day into a pin.
 
 module mncs.automation.schedule.v1;
 

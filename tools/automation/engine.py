@@ -77,14 +77,12 @@ def _schedule_descriptor(schedule: dict[str, Any], *, last_at_ms: int,
     if kind == "daily-utc":
         return SCHED_DAILY_UTC, int(schedule["hour"]), int(schedule["minute"])
     # Local days resolve against creation, never the epoch: history
-    # before the definition existed must not produce pins. Pin seqs are
-    # 1-based local-day numbers; serial 0 is reserved as "no sequence".
+    # before the definition existed must not produce pins. MNCS assigns the sequence number.
     floor = max(int(last_at_ms), int(created_ms))
     resolved = tzbridge.next_daily_local(
         tz_name=schedule["tz"], hour=int(schedule["hour"]),
         minute=int(schedule["minute"]), after_utc_ms=floor)
-    return SCHED_PINNED, int(resolved["at_utc_ms"]), int(
-        resolved["serial"]) + 1
+    return SCHED_DAILY_LOCAL, int(resolved["at_utc_ms"]), int(resolved["serial"])
 
 
 def _target_program(target: dict[str, Any]) -> str | None:
@@ -365,6 +363,7 @@ def _tick_schedule(*, paths: dict[str, Path], definition: dict[str, Any],
                  seq=int(decision["seq"]), at_ms=int(decision["at_ms"]),
                  new_prev=int(decision["new_prev"]),
                  trigger_kind="schedule", condition_value=None,
+                 completes=decision["completes"],
                  scheduled_at_ms=int(decision["at_ms"]))
 
 
@@ -466,7 +465,7 @@ def _fire(*, paths: dict[str, Path], definition: dict[str, Any],
           execute: bool, libraries: list[str], summary: dict[str, Any],
           seq: int, at_ms: int, new_prev: int, trigger_kind: str,
           condition_value: int | None,
-          scheduled_at_ms: int,
+          scheduled_at_ms: int, completes: bool = False,
           condition_observation: dict[str, Any] | None = None
           ) -> dict[str, Any]:
     aid = automation_id(definition["name"])
@@ -519,8 +518,7 @@ def _fire(*, paths: dict[str, Path], definition: dict[str, Any],
     state["prev_seq"] = new_prev
     state["last_at_ms"] = at_ms
     state["last_block_reason"] = None
-    if (definition["trigger"]["kind"] == "schedule"
-            and definition["trigger"]["schedule"]["kind"] == "one-shot"):
+    if completes:
         definition["lifecycle"] = "completed"
         store.write_json(paths["definitions"] / f"{aid}.json", definition)
         summary["lifecycle"] = "completed"
