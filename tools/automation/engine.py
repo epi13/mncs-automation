@@ -35,7 +35,6 @@ from typing import Any
 
 from . import conditions, native, store, targets, tzbridge
 from .codes import (
-    COND_FALSE,
     COND_UNKNOWN,
     EDGE_RISING,
     EDGE_WHILE_TRUE,
@@ -47,7 +46,6 @@ from .codes import (
     SCHED_DAILY_UTC,
     SCHED_INTERVAL,
     SCHED_PINNED,
-    TRIG_SCHEDULE,
     TRIG_WATCH,
 )
 from .model import automation_id, fresh_state, occurrence_id
@@ -78,8 +76,7 @@ def _schedule_descriptor(schedule: dict[str, Any], *, last_at_ms: int,
         return SCHED_INTERVAL, int(schedule["anchor_ms"]), int(
             schedule["period_ms"])
     if kind == "daily-utc":
-        tod = (int(schedule["hour"]) * 60 + int(schedule["minute"])) * 60000
-        return SCHED_DAILY_UTC, tod, 0
+        return SCHED_DAILY_UTC, int(schedule["hour"]), int(schedule["minute"])
     # Local days resolve against creation, never the epoch: history
     # before the definition existed must not produce pins. Pin seqs are
     # 1-based local-day numbers; serial 0 is reserved as "no sequence".
@@ -298,13 +295,6 @@ def _native_args(*, kind: int, p1: int, p2: int, trig: int, edge: int,
             "misfire": misfire, "bound": bound, "first": first}
 
 
-def _is_first(state: dict[str, Any]) -> int:
-    """1 on a schedule's first evaluation ever (no history to catch up)."""
-    if int(state.get("prev_seq", 0)) == 0 and not state.get("last_eval_ms"):
-        return 1
-    return 0
-
-
 def _tick_schedule(*, paths: dict[str, Path], definition: dict[str, Any],
                    state: dict[str, Any], state_path: Path, mncs: str,
                    now_ms: int, dry_run: bool, execute: bool,
@@ -319,15 +309,11 @@ def _tick_schedule(*, paths: dict[str, Path], definition: dict[str, Any],
     try:
         decision = native.evaluate_tick(
             mncs=mncs, libraries=libraries,
-            **_native_args(kind=kind, p1=p1, p2=p2, trig=TRIG_SCHEDULE,
-                           edge=EDGE_RISING,
-                           prev_cond=int(state.get("last_condition", 0)),
-                           cond=COND_FALSE, prev_seq=int(
-                               state.get("prev_seq", 0)),
-                           last_at=int(state.get("last_at_ms", 0)),
-                           now=now_ms, misfire=misfire,
-                           bound=int(definition["catchup_bound"]),
-                           first=_is_first(state)))
+            schedule_fields=True, sched_kind=kind, p1=p1, p2=p2,
+            prev_seq=int(state.get("prev_seq", 0)),
+            last_at_ms=int(state.get("last_at_ms", 0)), now_ms=now_ms,
+            misfire=misfire, bound=int(definition["catchup_bound"]),
+            evaluated=int(bool(state.get("last_eval_ms"))))
     except native.NativeError as error:
         state["eval_errors"] = int(state.get("eval_errors", 0)) + 1
         if not dry_run:

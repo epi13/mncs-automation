@@ -190,18 +190,21 @@ def watch_condition(mncs: str, function: str, args: list[dict[str, Any]]) -> int
     return value
 
 
-def evaluate_tick(*, mncs: str, libraries: list[str] | None = None,
+def evaluate_tick(*, mncs: str, schedule_fields: bool = False, libraries: list[str] | None = None,
                   timeout_s: int = 60, **fields: Any) -> dict[str, Any]:
     """Call native `evaluate_tick`; return the decoded TickDecision."""
     order = ("sched_kind", "p1", "p2", "trig_kind", "edge", "prev_cond",
              "cond", "prev_seq", "last_at_ms", "now_ms", "misfire", "bound",
              "first")
+    if schedule_fields:
+        order = ("sched_kind", "p1", "p2", "prev_seq", "last_at_ms", "now_ms",
+                 "misfire", "bound", "evaluated")
     args = [{"integer": {"value": int(fields[name])}} for name in order]
     document = call_function(
         mncs=mncs,
         program=str(NATIVE_DIR / "mncs" / "automation" / "evaluation.mncs"),
         module="mncs.automation.evaluation.v1",
-        function="evaluate_tick",
+        function="evaluate_schedule" if schedule_fields else "evaluate_tick",
         args=args,
         libraries=default_libraries((libraries or []) + [str(NATIVE_DIR)]),
         timeout_s=timeout_s,
