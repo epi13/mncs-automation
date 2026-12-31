@@ -228,12 +228,20 @@ def evaluate_resource_headroom(*, mncs: str,
         "measured_peak_bytes", "requested_memory_bytes",
         "scale_percent", "minimum_host_headroom_bytes",
     )
-    args = [{"integer": {"value": int(fields[name])}} for name in order]
+    # Invalid and missing quantities share a sentinel outside the nonnegative domain.
+    def number(value):
+        return value if type(value) is int and 0 <= value < 2**63 else -1
+
+    args = [{"integer": {"value": number(fields[name])}} for name in order]
+    for name in ("snapshot", "sample", "host_present", "observed", "records_schema",
+                 "records_present", "matches", "forge_receipt", "subject_matches", "declared"):
+        kind = "integer" if name == "matches" else "boolean"
+        args.append({kind: {"value": fields[name]}})
     document = call_function(
         mncs=mncs,
         program=str(NATIVE_DIR / "mncs" / "automation" / "evaluation.mncs"),
         module="mncs.automation.evaluation.v1",
-        function="evaluate_resource_headroom",
+        function="evaluate_monitor_sample",
         args=args,
         libraries=default_libraries((libraries or []) + [str(NATIVE_DIR)]),
         timeout_s=timeout_s,

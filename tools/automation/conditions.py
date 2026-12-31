@@ -11,9 +11,9 @@ Kinds (bounded on purpose; no generic rules engine):
 - path-changed: compare a file digest against the last observation;
   changed -> TRUE (and the new observation is returned for storage),
   same -> FALSE, unreadable -> UNKNOWN.
-- resource-headroom: correlate a fresh System Monitor projection with one
-  exact Forge receipt, then pass validated numeric facts to native Automation;
-  missing or mismatched facts -> UNKNOWN.
+- resource-headroom: pass decoded Monitor fields and Forge observations
+  to native Automation for admission and headroom evaluation. Missing or
+  mismatched facts yield UNKNOWN.
 """
 
 from __future__ import annotations
@@ -98,7 +98,7 @@ def evaluate_resource_headroom(
     max_age_ms: int,
     now_ms: int | None = None,
 ) -> tuple[int, dict[str, Any]]:
-    """Validate Monitor/Forge provenance, then ask native Automation for the decision."""
+    """Decode Monitor/Forge observations for native admission and resource evaluation."""
     def unknown(reason: str) -> tuple[int, dict[str, Any]]:
         return COND_UNKNOWN, {
             "kind": "resource-headroom",
@@ -125,83 +125,41 @@ def evaluate_resource_headroom(
             return unknown(f"monitor-projection-unavailable:{str(error)[:160]}")
     if not isinstance(document, dict):
         return unknown("monitor-projection-malformed")
-    schema = document.get("schema")
-    resource_sample = schema == "mncs.system-monitor.resource-sample.v1"
-    if schema not in {
-        "mncs.system-monitor.snapshot.v1",
-        "mncs.system-monitor.resource-sample.v1",
-    }:
-        return unknown("unexpected-monitor-snapshot-schema")
-    observed_at = document.get("observed_at")
-    max_i64 = 2**63 - 1
-    if (not isinstance(observed_at, int) or isinstance(observed_at, bool)
-            or observed_at < 0 or observed_at > max_i64):
-        return unknown("monitor-observation-time-unavailable")
-    if (now_ms is not None
-            and (not isinstance(now_ms, int) or isinstance(now_ms, bool)
-                 or now_ms < 0 or now_ms > max_i64)):
-        return unknown("automation-evaluation-time-unavailable")
-    evaluated_at = now_ms if now_ms is not None else int(time.time() * 1000)
-    if (not isinstance(evaluated_at, int) or isinstance(evaluated_at, bool)
-            or evaluated_at < 0 or evaluated_at > max_i64):
-        return unknown("automation-evaluation-time-unavailable")
-    numeric_inputs = {
-        "max_age_ms": max_age_ms,
-        "requested_memory_bytes": requested_memory_bytes,
-        "measurement_scale_percent": measurement_scale_percent,
-        "minimum_host_headroom_bytes": minimum_host_headroom_bytes,
-    }
-    for name, value in numeric_inputs.items():
-        if (not isinstance(value, int) or isinstance(value, bool)
-                or value < 0 or value > max_i64):
-            return unknown(f"automation-resource-input-invalid:{name}")
-    if not 100 <= measurement_scale_percent <= 500:
-        return unknown("automation-resource-input-invalid:measurement_scale_percent")
 
-    host = document.get("host")
-    if (resource_sample and isinstance(host, dict)
-            and host.get("memory_available_status") != "observed"):
-        return unknown("host-memory-availability-not-observed")
-    available = host.get("memory_available_bytes") if isinstance(host, dict) else None
-    if (not isinstance(available, int) or isinstance(available, bool)
-            or available < 0 or available > max_i64):
-        return unknown("host-memory-availability-unavailable")
-    records_document = document.get("execution_records")
-    if not isinstance(records_document, dict) or records_document.get("schema") != (
-        "mncs.system-monitor.execution-records.v1"
-    ):
-        return unknown("forge-execution-records-unavailable")
+    def mapping(value):
+        return value if isinstance(value, dict) else {}
+
+    schema = document.get("schema")
+    observed_at = document.get("observed_at")
+    evaluated_at = now_ms if now_ms is not None else int(time.time() * 1000)
+    host = mapping(document.get("host"))
+    available = host.get("memory_available_bytes")
+    records_document = mapping(document.get("execution_records"))
     records = records_document.get("records")
-    if not isinstance(records, list):
-        return unknown("forge-execution-records-malformed")
-    matches = [
-        row for row in records
-        if isinstance(row, dict) and row.get("execution") == measurement_execution
-    ]
-    if len(matches) != 1:
-        return unknown("measurement-execution-missing-or-ambiguous")
-    measurement = matches[0]
-    if measurement.get("source") != "forge_receipt":
-        return unknown("measurement-is-not-a-forge-receipt")
-    if measurement.get("subject_identity") != measurement_subject_identity:
-        return unknown("measurement-subject-identity-mismatch")
-    envelope = measurement.get("resource_envelope")
-    observations = measurement.get("resource_observations")
-    if not isinstance(envelope, dict) or envelope.get("declared") is not True:
-        return unknown("forge-resource-envelope-unavailable")
+    match_count = 0
+    measurement = {}
+    if isinstance(records, list):
+        for row in records:
+            if isinstance(row, dict) and row.get("execution") == measurement_execution:
+                match_count += 1
+                measurement = row
+    envelope = mapping(measurement.get("resource_envelope"))
     memory_limit = envelope.get("memory_max_bytes")
-    if (not isinstance(memory_limit, int) or isinstance(memory_limit, bool)
-            or memory_limit <= 0 or memory_limit > max_i64):
-        return unknown("forge-memory-envelope-unavailable")
-    peak = (observations.get("cgroup_memory_peak_bytes")
-            if isinstance(observations, dict) else None)
-    if (not isinstance(peak, int) or isinstance(peak, bool)
-            or peak < 0 or peak > max_i64):
-        return unknown("forge-memory-measurement-unavailable")
+    peak = mapping(measurement.get("resource_observations")).get("cgroup_memory_peak_bytes")
 
     try:
         decision = native.evaluate_resource_headroom(
             mncs=native.find_mncs(mncs),
+            snapshot=schema == "mncs.system-monitor.snapshot.v1",
+            sample=schema == "mncs.system-monitor.resource-sample.v1",
+            host_present=isinstance(document.get("host"), dict),
+            observed=host.get("memory_available_status") == "observed",
+            records_schema=records_document.get("schema") == "mncs.system-monitor.execution-records.v1",
+            records_present=isinstance(records, list),
+            matches=match_count,
+            forge_receipt=measurement.get("source") == "forge_receipt",
+            subject_matches=measurement.get("subject_identity") == measurement_subject_identity,
+            declared=envelope.get("declared") is True,
             observed_at_ms=observed_at,
             now_ms=evaluated_at,
             max_age_ms=max_age_ms,
@@ -220,6 +178,27 @@ def evaluate_resource_headroom(
             or condition not in (COND_FALSE, COND_TRUE, COND_UNKNOWN)
             or not isinstance(reason_code, int) or isinstance(reason_code, bool)):
         return unknown("automation-resource-decision-malformed")
+    admission_errors = {
+        6: "unexpected-monitor-snapshot-schema",
+        7: "monitor-observation-time-unavailable",
+        8: "automation-evaluation-time-unavailable",
+        9: "automation-resource-input-invalid:max_age_ms",
+        10: "automation-resource-input-invalid:requested_memory_bytes",
+        11: "automation-resource-input-invalid:measurement_scale_percent",
+        12: "automation-resource-input-invalid:minimum_host_headroom_bytes",
+        13: "host-memory-availability-not-observed",
+        14: "host-memory-availability-unavailable",
+        15: "forge-execution-records-unavailable",
+        16: "forge-execution-records-malformed",
+        17: "measurement-execution-missing-or-ambiguous",
+        18: "measurement-is-not-a-forge-receipt",
+        19: "measurement-subject-identity-mismatch",
+        20: "forge-resource-envelope-unavailable",
+        21: "forge-memory-envelope-unavailable",
+        22: "forge-memory-measurement-unavailable",
+    }
+    if reason_code in admission_errors:
+        return unknown(admission_errors[reason_code])
     reasons = {
         0: "resource-headroom-input-invalid",
         1: "monitor-observation-in-future",

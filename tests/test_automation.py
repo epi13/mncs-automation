@@ -878,6 +878,22 @@ class WatchTests(EngineCase):
         self.assertEqual(evidence["scaled_measurement_bytes"], 3_750)
         self.assertEqual(evidence["remaining_after_reserve_bytes"], 4_186)
 
+        records = sample["execution_records"]
+        for patch_fields, reason in [
+            ({"observed_at": True}, "monitor-observation-time-unavailable"),
+            ({"observed_at": 2**63}, "monitor-observation-time-unavailable"),
+            ({"execution_records": {**records, "records": records["records"] * 2}},
+             "measurement-execution-missing-or-ambiguous"),
+            ({"execution_records": {**records, "records": None}},
+             "forge-execution-records-malformed"),
+        ]:
+            with self.subTest(reason=reason):
+                condition, rejected = evaluate_resource_headroom(
+                    **arguments, document={**sample, **patch_fields}, now_ms=15_000)
+                self.assertEqual(condition, codes.COND_UNKNOWN)
+                self.assertEqual(rejected["reason"], reason)
+                self.assertNotIn("required_memory_bytes", rejected)
+
         sample["host"]["memory_available_status"] = "unknown"
         path.write_text(json.dumps(sample), encoding="utf-8")
         unknown, unknown_evidence = evaluate_resource_headroom(

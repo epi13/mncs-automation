@@ -39,16 +39,19 @@ Watches: `{cadence_ms>=1000, edge: rising|while-true, condition}` with
 conditions `test-verdict {program, libraries, test_identities,
 timeout_s}` and `path-changed {path}` (first observation bootstraps the
 baseline and does not fire). `resource-headroom` consumes a fresh
-`mncs.system-monitor.snapshot.v1` projection with its
+`mncs.system-monitor.snapshot.v1` or `mncs.system-monitor.resource-sample.v1`
+projection with its
 `mncs.system-monitor.execution-records.v1` section. It requires an exact
 Forge execution identity and subject SHA-256, a declared memory envelope,
 and a cgroup memory peak. It raises the next compiler estimate to at least
 the measured peak scaled by `measurement_scale_percent` (100..500), then
 fires only when that requirement plus `minimum_host_headroom_bytes` fits
 the observed host availability. Stale, ambiguous, mismatched, or incomplete
-measurements are UNKNOWN. The host bridge validates exact Monitor/Forge
-provenance; native Automation evaluates freshness, scaling, envelope fit,
-and available headroom. The full observation is retained with a fired
+measurements are UNKNOWN. The host decodes the projection and counts
+execution matches. Native Automation checks the schema, requires a unique
+matching Forge receipt and validates the numeric inputs before evaluating
+freshness, scaling, envelope fit and available headroom. Resource samples
+also require an observed memory availability status. The full observation is retained with a fired
 occurrence so the scheduling decision can be explained.
 
 ```json

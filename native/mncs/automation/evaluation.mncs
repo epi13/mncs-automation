@@ -107,8 +107,40 @@ fn resource_headroom_unknown(reason: u64, age_ms: i64) -> (decision: ResourceHea
     };
 }
 
-// Automation owns the resource-headroom predicate. The host bridge validates
-// provenance and schema, then passes the exact observed values here. Reason
+// Validate decoded Monitor and Forge observations before doing arithmetic.
+// Unrepresentable numeric fields cross the wire as -1. Error order is part
+// of the external evidence contract, including scale range after type checks.
+fn evaluate_monitor_sample(observed_at_ms: i64, now_ms: i64, max_age_ms: i64,
+    host_available_bytes: i64, envelope_memory_max_bytes: i64, measured_peak_bytes: i64,
+    requested_memory_bytes: i64, scale_percent: i64, minimum_host_headroom_bytes: i64,
+    snapshot: bool, sample: bool, host_present: bool, observed: bool,
+    records_schema: bool, records_present: bool, matches: u64,
+    forge_receipt: bool, subject_matches: bool, declared: bool)
+    -> (decision: ResourceHeadroomDecision) {
+    if snapshot == false && sample == false { return resource_headroom_unknown(6, 0); }
+    if observed_at_ms < 0 { return resource_headroom_unknown(7, 0); }
+    if now_ms < 0 { return resource_headroom_unknown(8, 0); }
+    if max_age_ms < 0 { return resource_headroom_unknown(9, 0); }
+    if requested_memory_bytes < 0 { return resource_headroom_unknown(10, 0); }
+    if scale_percent < 0 { return resource_headroom_unknown(11, 0); }
+    if minimum_host_headroom_bytes < 0 { return resource_headroom_unknown(12, 0); }
+    if scale_percent < 100 || scale_percent > 500 { return resource_headroom_unknown(11, 0); }
+    if sample && host_present && observed == false { return resource_headroom_unknown(13, 0); }
+    if host_available_bytes < 0 { return resource_headroom_unknown(14, 0); }
+    if records_schema == false { return resource_headroom_unknown(15, 0); }
+    if records_present == false { return resource_headroom_unknown(16, 0); }
+    if matches != 1 { return resource_headroom_unknown(17, 0); }
+    if forge_receipt == false { return resource_headroom_unknown(18, 0); }
+    if subject_matches == false { return resource_headroom_unknown(19, 0); }
+    if declared == false { return resource_headroom_unknown(20, 0); }
+    if envelope_memory_max_bytes <= 0 { return resource_headroom_unknown(21, 0); }
+    if measured_peak_bytes < 0 { return resource_headroom_unknown(22, 0); }
+    return evaluate_resource_headroom(observed_at_ms, now_ms, max_age_ms, host_available_bytes,
+        envelope_memory_max_bytes, measured_peak_bytes, requested_memory_bytes,
+        scale_percent, minimum_host_headroom_bytes);
+}
+
+// Resource arithmetic for admitted observations. Reason
 // codes: 0 invalid numeric input, 1 observation in the future, 2 stale,
 // 3 measurement exceeded its Forge envelope, 4 host headroom is insufficient,
 // 5 ready.
@@ -399,4 +431,22 @@ test resource_headroom_saturates_scaled_measurements_without_overflow() -> (resu
 test resource_headroom_rejects_invalid_numeric_inputs_as_unknown() -> (result: TestResult) {
     let invalid: ResourceHeadroomDecision = evaluate_resource_headroom(10000, 15000, 60000, 8192, 4096, 3000, 3500, 99, 256);
     return from_assertion(equals_bool(true, invalid.condition == cond_code(CondValue.Unknown) && invalid.reason == 0, 5324));
+}
+
+test monitor_admission_checks_observation_and_receipt_before_headroom() -> (result: TestResult) {
+    let valid: ResourceHeadroomDecision = evaluate_monitor_sample(
+        1000, 1500, 1000, 8192, 4096, 3000, 300, 125, 20,
+        false, true, true, true, true, true, 1, true, true, true);
+    let duplicate: ResourceHeadroomDecision = evaluate_monitor_sample(
+        1000, 1500, 1000, 8192, 4096, 3000, 300, 125, 20,
+        false, true, true, true, true, true, 2, false, false, false);
+    let missing: ResourceHeadroomDecision = evaluate_monitor_sample(
+        1000, 1500, 1000, 8192, 4096, 3000, 300, 125, 20,
+        false, true, true, false, true, true, 1, true, true, true);
+    let snapshot: ResourceHeadroomDecision = evaluate_monitor_sample(
+        1000, 1500, 1000, 8192, 4096, 3000, 300, 125, 20,
+        true, false, true, false, true, true, 1, true, true, true);
+    return from_assertion(equals_bool(true, valid.condition == 1 && snapshot.condition == 1
+        && duplicate.condition == 2 && duplicate.reason == 17
+        && missing.condition == 2 && missing.reason == 13, 5391));
 }
